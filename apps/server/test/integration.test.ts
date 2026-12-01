@@ -935,6 +935,53 @@ test("OAuth replacement during exchange discards stale tokens and denial clears 
   }
 });
 
+test("a pasted callback URL finishes only its own profile's pending authorization", async () => {
+  const fixture = await httpFixture(true);
+  const env = await setup();
+  try {
+    fixture.callback = env.daemon.url + "/oauth/callback";
+    const { data: p } = await env.api("/api/providers", "POST", {
+      name: "OAuth",
+      slug: "paste",
+      transport: { type: "http", url: fixture.base + "/mcp" },
+    });
+    const create = async (slug: string) =>
+      (
+        await env.api(`/api/providers/${p.provider.id}/profiles`, "POST", {
+          name: slug,
+          slug,
+          auth: { type: "oauth" },
+        })
+      ).data.profile.id as string;
+    const a = await create("a"),
+      b = await create("b");
+    const start = async (id: string) =>
+      new URL(
+        (await env.api(`/api/profiles/${id}/oauth/start`, "POST")).data
+          .authorizationUrl,
+      ).searchParams;
+    const aa = await start(a),
+      bb = await start(b);
+    const paste = (id: string, url: string) =>
+      env.api(`/api/profiles/${id}/oauth/callback`, "POST", { url });
+    const pasted = `http://127.0.0.1:7433/oauth/callback?state=${bb.get("state")}&code=fake`;
+    const wrong = await paste(a, pasted);
+    assert.equal(wrong.response.status, 400);
+    assert.match(wrong.data.error.message, /does not match/);
+    fixture.challenge = bb.get("code_challenge")!;
+    const done = await paste(b, ` ${pasted} `);
+    assert.equal(done.response.status, 200, JSON.stringify(done.data));
+    assert.equal(done.data.profile.status, "ready");
+    // Profile A's own flow is untouched and accepts just the query string.
+    fixture.challenge = aa.get("code_challenge")!;
+    const query = await paste(a, `code=fake&state=${aa.get("state")}`);
+    assert.equal(query.data.profile.status, "ready");
+  } finally {
+    await env.close();
+    await fixture.close();
+  }
+});
+
 test("unsolicited queue overflow closes the session instead of silently dropping messages", async () => {
   const fixture = await httpFixture();
   const env = await setup();

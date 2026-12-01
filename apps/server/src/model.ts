@@ -67,6 +67,8 @@ export const profilePatch = z.object({
   name: name.optional(),
   auth: authInput.optional(),
 });
+/** A callback URL pasted by hand when the browser could not reach `/oauth/callback`. */
+export const oauthCallbackInput = z.object({ url: z.string().trim().min(1).max(8192) });
 const profileIds = z.array(z.string().min(1).max(64)).max(64);
 export const toolkitInput = z.object({ name, slug, profileIds });
 export const toolkitPatch = z.object({

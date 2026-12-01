@@ -14,6 +14,7 @@ import {
   providerInput,
   profileInput,
   profilePatch,
+  oauthCallbackInput,
   toolkitInput,
   toolkitPatch,
   compatible,
@@ -117,6 +118,16 @@ export async function createProxyServer(options: ServerOptions = {}) {
     /** Profile sessions and any toolkit or root session that includes the profile. */
     const closeProfile = (id: string, why: CloseReason) =>
       Promise.all([proxy.closeProfile(id, why), toolkits.closeProfile(id, why)]);
+    /** Finishes a pending authorization from callback parameters, redirected or pasted. */
+    const completeAuthorization = async (params: URLSearchParams) => {
+      const state = params.get("state");
+      const code = params.get("code");
+      if (!state || (!code && !params.has("error")))
+        throw new AppError("oauth_state", "Missing authorization state or code");
+      const profileId = await oauth.callback(state, code, params.get("error"));
+      await closeProfile(profileId, "reconnected");
+      return profileId;
+    };
     const runtime = Context.make(Storage, store).pipe(
       Context.add(ProxyService, proxy),
     );
@@ -256,22 +267,10 @@ export async function createProxyServer(options: ServerOptions = {}) {
         return;
       }
       if (url.pathname === "/oauth/callback" && method === "GET") {
-        const state = url.searchParams.get("state");
-        const code = url.searchParams.get("code");
-        if (!state || (!code && !url.searchParams.has("error")))
-          throw new AppError(
-            "oauth_state",
-            "Missing authorization state or code",
-          );
         let status = 200;
         let outcome: CallbackOutcome;
         try {
-          const profileId = await oauth.callback(
-            state,
-            code,
-            url.searchParams.get("error"),
-          );
-          await closeProfile(profileId, "reconnected");
+          const profileId = await completeAuthorization(url.searchParams);
           const profile = storage.profile(profileId);
           outcome = {
             ok: true,
@@ -506,6 +505,25 @@ export async function createProxyServer(options: ServerOptions = {}) {
           ) {
             const authorization = await oauth.start(id);
             json(res, 200, authorization);
+            return;
+          }
+          if (
+            parts.length === 5 &&
+            parts[3] === "oauth" &&
+            parts[4] === "callback" &&
+            method === "POST"
+          ) {
+            // Accepts the full callback URL or just its query string, with or without `?`.
+            const pasted = oauthCallbackInput.parse(await body(req)).url;
+            const query = pasted.slice(pasted.indexOf("?") + 1).split("#")[0];
+            const params = new URLSearchParams(query);
+            if (params.get("state") !== storage.secret(id).pending?.state)
+              throw new AppError(
+                "oauth_state",
+                "This URL does not match the pending authorization",
+              );
+            await completeAuthorization(params);
+            json(res, 200, { profile: storage.view(storage.profile(id), base) });
             return;
           }
         }
