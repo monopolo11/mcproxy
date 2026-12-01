@@ -143,7 +143,10 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
             aria-label="Callback URL"
             placeholder="Or paste the callback URL"
             value={callbackUrl}
-            onChange={(event) => setCallbackUrl(event.target.value)}
+            onChange={(event) => {
+              setCallbackUrl(event.target.value)
+              if (complete.isError) complete.reset()
+            }}
             className="h-8"
           />
           <Button type="submit" size="sm" variant="outline" disabled={!callbackUrl.trim() || complete.isPending}>

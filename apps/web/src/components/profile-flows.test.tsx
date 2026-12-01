@@ -115,10 +115,12 @@ it("finishes a pending authorization from a pasted callback URL", async () => {
     current = { ...profile, oauthStatus: "pending" }
     return { authorizationUrl: "https://fixture.example/authorize" }
   })
-  const complete = vi.spyOn(api, "completeOAuth").mockImplementation(async () => {
-    current = profile
-    return { profile }
-  })
+  const complete = vi.spyOn(api, "completeOAuth")
+    .mockRejectedValueOnce(new Error("This URL does not match the pending authorization"))
+    .mockImplementation(async () => {
+      current = profile
+      return { profile }
+    })
   const authorized = vi.spyOn(toast, "success")
   function Harness() {
     const query = useQuery(profilesQuery(provider.id))
@@ -129,10 +131,16 @@ it("finishes a pending authorization from a pasted callback URL", async () => {
   await click("Reconnect")
   const input = document.querySelector<HTMLInputElement>('input[aria-label="Callback URL"]')
   expect(input).not.toBeNull()
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "http://127.0.0.1:7433/oauth/callback?state=s&code=c")
+  const paste = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value)
     input!.dispatchEvent(new Event("input", { bubbles: true }))
   })
+  await paste("http://127.0.0.1:7433/oauth/callback?state=wrong&code=c")
+  await click("Finish")
+  expect(container.textContent).toContain("does not match")
+  // Editing the URL clears the stale error.
+  await paste("http://127.0.0.1:7433/oauth/callback?state=s&code=c")
+  expect(container.textContent).not.toContain("does not match")
   await click("Finish")
   expect(complete).toHaveBeenCalledWith(profile.id, "http://127.0.0.1:7433/oauth/callback?state=s&code=c")
   expect(container.textContent).not.toContain("Waiting for authorization")
