@@ -225,6 +225,9 @@ export const api = {
   revealToken: (owner: TokenOwner) => request<{ accessToken: string }>("GET", tokenPath(owner)),
   startOAuth: (profileId: string) =>
     request<{ authorizationUrl: string }>("POST", `/api/profiles/${id(profileId)}/oauth/start`),
+  /** Finishes a pending authorization with a callback URL the user pasted. */
+  completeOAuth: (profileId: string, url: string) =>
+    request<{ profile: Profile }>("POST", `/api/profiles/${id(profileId)}/oauth/callback`, { url }),
   testProfile: (profileId: string) =>
     request<TestResult>("POST", `/api/profiles/${id(profileId)}/test`),
   /** Connects upstream to list tools; slow, so callers fetch on demand. */

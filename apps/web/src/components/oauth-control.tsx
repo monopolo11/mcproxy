@@ -1,9 +1,11 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { useEffect, useState } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { errorMessage, type Profile } from "@/lib/api"
-import { profilesQuery, useStartOAuth } from "@/lib/queries"
+import { profilesQuery, useCompleteOAuth, useStartOAuth } from "@/lib/queries"
+import { CopyButton } from "./copy-button"
 import { ErrorText } from "./field"
 
 const POLL_MS = 2_000
@@ -14,10 +16,14 @@ type Pending = { url: string; observedAt: number }
 /**
  * Starts the daemon's OAuth flow in a new tab and polls profile state until the
  * daemon reports the outcome. The UI never marks a profile connected itself.
+ * When the browser cannot reach the daemon's callback (another device, a
+ * remote daemon), the user pastes the callback URL and the daemon finishes it.
  */
 export function OAuthControl({ profile, onConnectionChange }: { profile: Profile; onConnectionChange?: () => void }) {
   const client = useQueryClient()
   const start = useStartOAuth()
+  const complete = useCompleteOAuth()
+  const [callbackUrl, setCallbackUrl] = useState("")
   const [pending, setPending] = useState<Pending>()
   const [outcome, setOutcome] = useState<string>()
 
@@ -63,6 +69,8 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
 
   const begin = () => {
     setOutcome(undefined)
+    setCallbackUrl("")
+    complete.reset()
     // Open synchronously inside the click so popup blockers allow it.
     const popup = window.open("about:blank", "_blank")
     start.mutate(profile.id, {
@@ -93,6 +101,15 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
     })
   }
 
+  // Success and exchange failures both land in profile state, which the effect above reads.
+  const submitCallback = (event: FormEvent) => {
+    event.preventDefault()
+    complete.mutate(
+      { profileId: profile.id, url: callbackUrl },
+      { onSettled: () => client.invalidateQueries({ queryKey: profilesQuery(profile.providerId).queryKey }) },
+    )
+  }
+
   const label = profile.status === "ready" ? "Reconnect" : "Connect"
   const authorizationError = outcome ?? (current?.oauthStatus === "error" ? current.lastError : undefined)
 
@@ -109,6 +126,7 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
                 Open page
               </a>
             </Button>
+            <CopyButton value={pending.url} label="Copy authorization link" />
             <Button variant="ghost" size="sm" onClick={finish}>
               Stop waiting
             </Button>
@@ -119,6 +137,24 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
           </Button>
         )}
       </div>
+      {pending ? (
+        <form className="flex max-w-lg items-center gap-2" onSubmit={submitCallback}>
+          <Input
+            aria-label="Callback URL"
+            placeholder="Or paste the callback URL"
+            value={callbackUrl}
+            onChange={(event) => {
+              setCallbackUrl(event.target.value)
+              if (complete.isError) complete.reset()
+            }}
+            className="h-8"
+          />
+          <Button type="submit" size="sm" variant="outline" disabled={!callbackUrl.trim() || complete.isPending}>
+            {complete.isPending ? "Finishing" : "Finish"}
+          </Button>
+        </form>
+      ) : null}
+      {pending && complete.error ? <ErrorText>{errorMessage(complete.error)}</ErrorText> : null}
       {start.error ? <ErrorText>{errorMessage(start.error)}</ErrorText> : null}
       {authorizationError ? <ErrorText>{authorizationError}</ErrorText> : null}
     </div>

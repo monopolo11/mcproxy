@@ -108,6 +108,45 @@ it("keeps reconnect pending while ready and displays denial or successful comple
   expect(authorized).toHaveBeenCalledWith("Work authorized")
 })
 
+it("finishes a pending authorization from a pasted callback URL", async () => {
+  let current = profile
+  vi.mocked(api.listProfiles).mockImplementation(async () => ({ profiles: [current] }))
+  vi.spyOn(api, "startOAuth").mockImplementation(async () => {
+    current = { ...profile, oauthStatus: "pending" }
+    return { authorizationUrl: "https://fixture.example/authorize" }
+  })
+  const complete = vi.spyOn(api, "completeOAuth")
+    .mockRejectedValueOnce(new Error("This URL does not match the pending authorization"))
+    .mockImplementation(async () => {
+      current = profile
+      return { profile }
+    })
+  const authorized = vi.spyOn(toast, "success")
+  function Harness() {
+    const query = useQuery(profilesQuery(provider.id))
+    return query.data?.[0] ? <OAuthControl profile={query.data[0]} /> : null
+  }
+  await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>))
+  await flush()
+  await click("Reconnect")
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Callback URL"]')
+  expect(input).not.toBeNull()
+  const paste = (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value)
+    input!.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await paste("http://127.0.0.1:7433/oauth/callback?state=wrong&code=c")
+  await click("Finish")
+  expect(container.textContent).toContain("does not match")
+  // Editing the URL clears the stale error.
+  await paste("http://127.0.0.1:7433/oauth/callback?state=s&code=c")
+  expect(container.textContent).not.toContain("does not match")
+  await click("Finish")
+  expect(complete).toHaveBeenCalledWith(profile.id, "http://127.0.0.1:7433/oauth/callback?state=s&code=c")
+  expect(container.textContent).not.toContain("Waiting for authorization")
+  expect(authorized).toHaveBeenCalledWith("Work authorized")
+})
+
 it("keeps the stored auth label when cancelling replacement and clears stale connection tests after saving", async () => {
   const stored: Profile = { ...profile, authType: "headers", oauthStatus: undefined }
   vi.mocked(api.listProfiles).mockResolvedValue({ profiles: [stored] })

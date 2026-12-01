@@ -194,6 +194,13 @@ export function useStartOAuth() {
   return useMutation({ gcTime: 0, mutationFn: (profileId: string) => api.startOAuth(profileId) })
 }
 
+export function useCompleteOAuth() {
+  return useMutation({
+    gcTime: 0,
+    mutationFn: ({ profileId, url }: { profileId: string; url: string }) => api.completeOAuth(profileId, url),
+  })
+}
+
 export function useCreateToolkit() {
   const client = useQueryClient()
   return useMutation({
