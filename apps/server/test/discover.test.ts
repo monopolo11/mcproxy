@@ -45,7 +45,13 @@ test("auth discovery tells none, OAuth and bearer upstreams apart", async () => 
   base = `http://127.0.0.1:${address.port}`;
   const dir = await mkdtemp(join(tmpdir(), "discover-"));
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
-  const cookie = await ownerOf(daemon);
+  const cookie = await ownerOf(daemon, {
+    cleanup: async () => {
+      upstream.closeAllConnections();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    },
+  });
   try {
     const expected = { open: "none", challenge: "oauth", resource: "oauth", legacy: "oauth", bearer: "bearer", missing: null } as const;
     for (const [next, authType] of Object.entries(expected)) {

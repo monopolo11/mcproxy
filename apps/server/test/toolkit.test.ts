@@ -11,7 +11,7 @@ import { ownerOf } from "./owner.js";
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "mcproxy-toolkit-"));
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
-  const cookie = await ownerOf(daemon);
+  const cookie = await ownerOf(daemon, { cleanup: () => rm(dir, { recursive: true, force: true }) });
   async function api(path: string, method = "GET", value?: unknown) {
     const response = await fetch(daemon.url + path, {
       method,

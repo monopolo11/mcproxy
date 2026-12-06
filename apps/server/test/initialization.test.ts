@@ -16,7 +16,7 @@ for (const failure of [
   test(`rejected initialization (${failure.status}) releases its session and stdio process`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "mcproxy-initialize-"));
     const daemon = await createProxyServer({ stateDir: dir, port: 0 });
-    const cookie = await ownerOf(daemon);
+    const cookie = await ownerOf(daemon, { cleanup: () => rm(dir, { recursive: true, force: true }) });
     const pidFile = join(dir, "child.pid");
     const create = async (path: string, value: unknown) => {
       const response = await fetch(daemon.url + path, {

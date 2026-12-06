@@ -91,6 +91,15 @@ export class Auths {
     /** Extra origins trusted by the instance for `origin`, e.g. the Vite dev server. */
     private readonly trusted: (origin: string) => string[],
   ) {}
+  /**
+   * Sign-in attempts per connecting address, whatever it forwards: a proxy's
+   * clients keep their own Better Auth budgets, but a peer forging
+   * X-Forwarded-For cannot make up a fresh one for every guess.
+   */
+  async signInAllowed(req: IncomingMessage) {
+    const peer = req.socket.remoteAddress ?? "unknown";
+    return (await this.limits.consume(`peer:${peer}|/sign-in/email`, { window: 60, max: 60 })).allowed;
+  }
   for(origin: string) {
     let auth = this.byOrigin.get(origin);
     if (!auth) {

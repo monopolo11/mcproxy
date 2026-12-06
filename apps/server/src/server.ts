@@ -389,6 +389,8 @@ export async function createProxyServer(options: ServerOptions = {}) {
         if (parts[1] === "auth") {
           if (!isPublicAuthRoute(url.pathname))
             throw new AppError("not_found", "Route not found", 404);
+          if (url.pathname === "/api/auth/sign-in/email" && !(await auths.signInAllowed(req)))
+            throw new AppError("too_many_requests", "Too many sign-in attempts. Try again in a minute", 429);
           await handleAuth(auth, origin, req, res, method === "POST" ? await raw(req) : undefined, clientAddress(req, !!front));
           return;
         }

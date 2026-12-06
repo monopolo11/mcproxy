@@ -140,6 +140,13 @@ test("remote origins share one listener that never passes for the loopback origi
       200,
       "another client behind the same proxy still signs in",
     );
+    // A peer inventing a new forwarded address per guess still hits its own cap.
+    let capped = 0;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const forged = { ...domain, "X-Forwarded-For": `198.51.100.${attempt}` };
+      if ((await send(port, "/api/auth/sign-in/email", forged, "POST", wrong)).status === 429) capped++;
+    }
+    assert.ok(capped > 0, "forged forwarding headers do not buy unlimited attempts");
   } finally {
     await env.close();
   }

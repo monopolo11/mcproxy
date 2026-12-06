@@ -28,14 +28,19 @@ export async function signInOwner(url: string) {
 }
 
 /**
- * Signs a fresh daemon's owner in, closing the daemon if that fails so a
- * broken sign-in fails the test instead of leaving a listener open.
+ * Signs a fresh daemon's owner in. If that fails, closes the daemon and runs
+ * `cleanup` (fixture servers, temp dirs), so a broken sign-in fails the test
+ * instead of leaving listeners or directories behind.
  */
-export async function ownerOf(daemon: { url: string; close(): Promise<void> }, sign = () => signInOwner(daemon.url)) {
+export async function ownerOf(
+  daemon: { url: string; close(): Promise<void> },
+  { sign = () => signInOwner(daemon.url), cleanup }: { sign?: () => Promise<string>; cleanup?: () => Promise<unknown> } = {},
+) {
   try {
     return await sign();
   } catch (error) {
     await daemon.close();
+    await cleanup?.();
     throw error;
   }
 }
