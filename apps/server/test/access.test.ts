@@ -146,7 +146,12 @@ test("remote origins share one listener that never passes for the loopback origi
       const forged = { ...domain, "X-Forwarded-For": `198.51.100.${attempt}` };
       if ((await send(port, "/api/auth/sign-in/email", forged, "POST", wrong)).status === 429) capped++;
     }
-    assert.ok(capped > 0, "forged forwarding headers do not buy unlimited attempts");
+    assert.ok(capped >= 50, "forged forwarding headers buy at most a few fresh budgets a minute");
+    assert.equal(
+      (await send(port, "/api/auth/sign-in/email", { ...domain, "X-Forwarded-For": "100.64.0.10" }, "POST", owner)).status,
+      200,
+      "clients already signed in through the proxy are not locked out by the flood",
+    );
   } finally {
     await env.close();
   }

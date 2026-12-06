@@ -85,6 +85,8 @@ export const isPublicAuthRoute = (path: string) => publicRoutes.has(path.replace
 export class Auths {
   private readonly byOrigin = new Map<string, Auth>();
   private readonly limits = limiter();
+  /** Per connecting address: the forwarded clients it signed in for this minute. */
+  private readonly forwarded = new Map<string, { start: number; clients: Set<string> }>();
   constructor(
     private readonly sqlite: Database.Database,
     private readonly secret: string,
@@ -92,13 +94,26 @@ export class Auths {
     private readonly trusted: (origin: string) => string[],
   ) {}
   /**
-   * Sign-in attempts per connecting address, whatever it forwards: a proxy's
-   * clients keep their own Better Auth budgets, but a peer forging
-   * X-Forwarded-For cannot make up a fresh one for every guess.
+   * Whether a sign-in from `client` (see `clientAddress`) may reach Better
+   * Auth. Each client already has its own Better Auth budget; this caps how many
+   * new forwarded addresses one connecting peer may bring per minute. A real
+   * proxy appends the true address, so its clients never count against each
+   * other, while a peer forging X-Forwarded-For cannot mint a fresh budget
+   * for every guess. Clients already seen this minute are never refused here.
    */
-  async signInAllowed(req: IncomingMessage) {
+  signInAllowed(req: IncomingMessage, client: string) {
     const peer = req.socket.remoteAddress ?? "unknown";
-    return (await this.limits.consume(`peer:${peer}|/sign-in/email`, { window: 60, max: 60 })).allowed;
+    if (client === peer) return true;
+    const now = Date.now();
+    let seen = this.forwarded.get(peer);
+    if (!seen || now - seen.start >= 60_000) {
+      seen = { start: now, clients: new Set() };
+      this.forwarded.set(peer, seen);
+    }
+    if (seen.clients.has(client)) return true;
+    if (seen.clients.size >= 10) return false;
+    seen.clients.add(client);
+    return true;
   }
   for(origin: string) {
     let auth = this.byOrigin.get(origin);
