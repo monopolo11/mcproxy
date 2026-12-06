@@ -15,11 +15,11 @@ import {
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { createProxyServer } from "../src/server.js";
-import { signInOwner } from "./owner.js";
+import { ownerOf } from "./owner.js";
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "mcproxy-test-"));
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
-  const cookie = await signInOwner(daemon.url);
+  const cookie = await ownerOf(daemon);
   async function api(path: string, method = "GET", value?: unknown) {
     const response = await fetch(daemon.url + path, {
       method,

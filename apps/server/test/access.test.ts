@@ -123,6 +123,23 @@ test("remote origins share one listener that never passes for the loopback origi
       404,
       "sign-up and other Better Auth routes stay closed",
     );
+
+    // Behind a local proxy every browser shares its socket, so each gets the
+    // sign-in budget of the address the proxy forwarded, not one shared budget.
+    const wrong = { ...owner, password: "not-the-password" };
+    for (let attempt = 0; attempt < 12; attempt++)
+      await send(port, "/api/auth/sign-in/email", { ...domain, "X-Forwarded-For": "100.64.0.9" }, "POST", wrong);
+    assert.equal(
+      (await send(port, "/api/auth/sign-in/email", { ...domain, "X-Forwarded-For": "100.64.0.9" }, "POST", owner)).status,
+      429,
+      "the guessing client is limited",
+    );
+    assert.equal(
+      (await send(port, "/api/auth/sign-in/email", { ...domain, "X-Forwarded-For": "spoofed, 100.64.0.10" }, "POST", owner))
+        .status,
+      200,
+      "another client behind the same proxy still signs in",
+    );
   } finally {
     await env.close();
   }

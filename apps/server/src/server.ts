@@ -27,7 +27,7 @@ import {
 } from "./model.js";
 import { Store, hash, type Group } from "./store.js";
 import { Access, type Reach } from "./access.js";
-import { Auths, authSecret, handleAuth, isPublicAuthRoute, requestHeaders } from "./auth.js";
+import { Auths, authSecret, clientAddress, handleAuth, isPublicAuthRoute, requestHeaders } from "./auth.js";
 import {
   defaultPort,
   localPlatform,
@@ -119,6 +119,13 @@ export async function createProxyServer(options: ServerOptions = {}) {
       origin === base ? [devOrigin] : [],
     );
     let settingUp: Promise<unknown> = Promise.resolve();
+    /** Runs role changes and removals one at a time, so the last-admin check holds. */
+    let adminQueue: Promise<unknown> = Promise.resolve();
+    const adminChanges = <T>(change: () => Promise<T>) => {
+      const run = adminQueue.then(change);
+      adminQueue = run.catch(() => {});
+      return run;
+    };
     const oauth = new OAuth(store, () => base);
     const proxy = await acquire(
       async () => new ProxySessions(store, oauth),
@@ -382,7 +389,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
         if (parts[1] === "auth") {
           if (!isPublicAuthRoute(url.pathname))
             throw new AppError("not_found", "Route not found", 404);
-          await handleAuth(auth, origin, req, res, method === "POST" ? await raw(req) : undefined);
+          await handleAuth(auth, origin, req, res, method === "POST" ? await raw(req) : undefined, clientAddress(req, !!front));
           return;
         }
         if (url.pathname === "/api/setup") {
@@ -411,7 +418,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
             return;
           }
         }
-        const headers = requestHeaders(req);
+        const headers = requestHeaders(req, clientAddress(req, !!front));
         // A session past its update age is extended; pass the renewed cookie on.
         const { headers: renewed, response: session } = await auth.api.getSession({
           headers,
@@ -815,36 +822,48 @@ export async function createProxyServer(options: ServerOptions = {}) {
         if (parts[1] === "users" && parts[2] && parts.length === 3) {
           requireAdmin();
           const id = parts[2];
-          const user = access.user(id);
-          const deviceIds = access.devices(id).map((d) => d.id);
+          access.user(id);
           if (method === "PATCH") {
             const patch = userPatch.parse(await body(req));
-            if (patch.role && patch.role !== "admin" && user.role === "admin" && access.adminsBesides(id) === 0)
-              throw new AppError("last_admin", "Keep at least one admin", 409);
-            const key = (targets: { providerId: string; profileId?: string }[]) =>
-              targets.map((t) => `${t.providerId}/${t.profileId ?? ""}`).sort().join(",");
-            const regranted = patch.targets !== undefined && key(patch.targets) !== key(access.userTargets(id));
-            if (patch.targets) access.setUserTargets(id, patch.targets);
-            if (patch.role && patch.role !== user.role)
-              await auth.api.setRole({ headers, body: { userId: id, role: patch.role } });
-            if (patch.password) {
-              await auth.api.setUserPassword({ headers, body: { userId: id, newPassword: patch.password } });
-              // A reset takes the account back: browsers signed in with the old password are signed out.
-              if (id !== me.id) await auth.api.revokeUserSessions({ headers, body: { userId: id } });
-            }
-            // Only a real change of reach reconnects devices; a password reset does not.
-            if ((patch.role && patch.role !== user.role) || regranted)
-              await closeDevices(deviceIds, "access-changed");
+            await adminChanges(async () => {
+              // Read inside the lock, so two demotions cannot both see another admin.
+              const user = access.user(id);
+              if (patch.role && patch.role !== "admin" && user.role === "admin" && access.adminsBesides(id) === 0)
+                throw new AppError("last_admin", "Keep at least one admin", 409);
+              const key = (targets: { providerId: string; profileId?: string }[]) =>
+                targets.map((t) => `${t.providerId}/${t.profileId ?? ""}`).sort().join(",");
+              // Only a real change of reach reconnects devices; a password reset does not.
+              const reconnect =
+                (patch.role !== undefined && patch.role !== user.role) ||
+                (patch.targets !== undefined && key(patch.targets) !== key(access.userTargets(id)));
+              try {
+                if (patch.targets) access.setUserTargets(id, patch.targets);
+                if (patch.role && patch.role !== user.role)
+                  await auth.api.setRole({ headers, body: { userId: id, role: patch.role } });
+                if (patch.password) {
+                  await auth.api.setUserPassword({ headers, body: { userId: id, newPassword: patch.password } });
+                  // A reset takes the account back: browsers signed in with the old password are signed out.
+                  if (id !== me.id) await auth.api.revokeUserSessions({ headers, body: { userId: id } });
+                }
+              } finally {
+                // Devices read now, after the change, include any made meanwhile; closed even if a later step failed.
+                if (reconnect) await closeDevices(access.devices(id).map((d) => d.id), "access-changed");
+              }
+            });
             json(res, 200, { user: access.userView(access.user(id)) });
             return;
           }
           if (method === "DELETE") {
             if (id === me.id)
               throw new AppError("forbidden", "You cannot remove your own account", 403);
-            if (user.role === "admin" && access.adminsBesides(id) === 0)
-              throw new AppError("last_admin", "Keep at least one admin", 409);
-            await auth.api.removeUser({ headers, body: { userId: id } });
-            await closeDevices(deviceIds, "device-deleted");
+            await adminChanges(async () => {
+              const user = access.user(id);
+              if (user.role === "admin" && access.adminsBesides(id) === 0)
+                throw new AppError("last_admin", "Keep at least one admin", 409);
+              const deviceIds = access.devices(id).map((d) => d.id);
+              await auth.api.removeUser({ headers, body: { userId: id } });
+              await closeDevices(deviceIds, "device-deleted");
+            });
             json(res, 204);
             return;
           }

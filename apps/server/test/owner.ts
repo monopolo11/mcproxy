@@ -26,3 +26,16 @@ export async function signInOwner(url: string) {
   if (response.status !== 201) throw new Error(`setup failed: ${response.status} ${await response.text()}`);
   return signIn(url);
 }
+
+/**
+ * Signs a fresh daemon's owner in, closing the daemon if that fails so a
+ * broken sign-in fails the test instead of leaving a listener open.
+ */
+export async function ownerOf(daemon: { url: string; close(): Promise<void> }, sign = () => signInOwner(daemon.url)) {
+  try {
+    return await sign();
+  } catch (error) {
+    await daemon.close();
+    throw error;
+  }
+}

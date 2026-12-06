@@ -101,23 +101,46 @@ export class Auths {
   }
 }
 
+const loopback = (address: string | undefined) =>
+  address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
+
+/**
+ * The client address that rate limits key on. On the remote listener, a
+ * loopback peer is a local proxy (tailscale serve, Caddy, cloudflared), so the
+ * client is the last `X-Forwarded-For` entry, the one that proxy appended.
+ * Anywhere else the socket address is the client and forwarding headers are ignored.
+ */
+export function clientAddress(req: IncomingMessage, remote: boolean) {
+  const socket = req.socket.remoteAddress;
+  const forwarded = req.headers["x-forwarded-for"];
+  const last = (Array.isArray(forwarded) ? forwarded.join(",") : forwarded)?.split(",").at(-1)?.trim();
+  return remote && loopback(socket) && last ? last : (socket ?? "unknown");
+}
+
 /** Node request headers as Fetch headers, without forwarding headers a client could forge. */
-export function requestHeaders(req: IncomingMessage) {
+export function requestHeaders(req: IncomingMessage, client: string) {
   const headers = new Headers();
   for (const [name, value] of Object.entries(req.headers)) {
     if (value === undefined || /^(x-forwarded-|forwarded$|x-real-ip$|x-mcproxy-client-ip$)/i.test(name)) continue;
     for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
   }
-  headers.set("x-mcproxy-client-ip", req.socket.remoteAddress ?? "unknown");
+  headers.set("x-mcproxy-client-ip", client);
   return headers;
 }
 
 /** Runs a Better Auth route for `origin` and writes its response. */
-export async function handleAuth(auth: Auth, origin: string, req: IncomingMessage, res: ServerResponse, body: Buffer | undefined) {
+export async function handleAuth(
+  auth: Auth,
+  origin: string,
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: Buffer | undefined,
+  client: string,
+) {
   const response = await auth.handler(
     new Request(origin + (req.url ?? "/"), {
       method: req.method,
-      headers: requestHeaders(req),
+      headers: requestHeaders(req, client),
       ...(body && req.method !== "GET" && req.method !== "HEAD" ? { body: new Uint8Array(body) } : {}),
     }),
   );

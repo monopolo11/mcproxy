@@ -120,8 +120,8 @@ test("profiles API reports denied and failed first authorizations with safe HTML
   assert.ok(address && typeof address !== "string");
   base = `http://127.0.0.1:${address.port}`;
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
-  const { signInOwner } = await import("./owner.js");
-  const cookie = await signInOwner(daemon.url);
+  const { ownerOf } = await import("./owner.js");
+  const cookie = await ownerOf(daemon);
   const api = async (path: string, value?: unknown) => {
     const response = await fetch(daemon.url + path, {
       method: value === undefined ? "GET" : "POST",

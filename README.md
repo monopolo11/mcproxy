@@ -50,7 +50,7 @@ The UI requires an account on every origin, loopback included. On first run, ope
 
 A **device** is one MCP client's own bearer token, made by its user under Devices. It opens every profile endpoint, enabled provider root and toolkit it is allowed to, so one client entry per machine is enough. A device either follows its owner's access or is limited to chosen MCPs and profiles, and never reaches past its owner: narrowing a member's grants, changing their role or removing them narrows or revokes their devices at once and closes their sessions. On a root or toolkit, a device sees only the members it may use, under the same tool prefixes as the full endpoint. Sessions belong to the token that opened them. Endpoint tokens (profile, toolkit, root) keep working as before and stay admin-only.
 
-Sign-in is rate limited per daemon (10 attempts a minute per client address). The session cookie is scoped by port, so two daemons, or another Better Auth app, on the same host do not sign each other out.
+Sign-in is rate limited per daemon (10 attempts a minute per client address). On the remote listener, a request from a local proxy counts against the address that proxy appended to `X-Forwarded-For`, so clients behind one proxy keep separate budgets. The session cookie is scoped by port, so two daemons, or another Better Auth app, on the same host do not sign each other out.
 
 ## Remote access
 

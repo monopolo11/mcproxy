@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer } from "../src/server.js";
-import { signIn, signInOwner } from "./owner.js";
+import { ownerOf, signIn } from "./owner.js";
 import { gitSource, UpdateError, type UpdateSource } from "../src/update.js";
 import { parseVersion, type Release } from "../src/version.js";
 
@@ -37,7 +37,7 @@ function fakeSource(tag: string, tags: string[]) {
 async function daemon(dir: string, updates: UpdateSource) {
   const server = await createProxyServer({ stateDir: dir, port: 0, updates });
   const fresh = (await (await fetch(server.url + "/api/setup")).json()).needed;
-  const cookie = fresh ? await signInOwner(server.url) : await signIn(server.url);
+  const cookie = await ownerOf(server, fresh ? undefined : () => signIn(server.url));
   const api = async (path: string, method = "GET", value?: unknown, marker = true) => {
     const response = await fetch(server.url + path, {
       method,

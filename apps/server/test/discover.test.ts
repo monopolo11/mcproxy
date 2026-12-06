@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAuth } from "../src/discover.js";
 import { createProxyServer } from "../src/server.js";
-import { signInOwner } from "./owner.js";
+import { ownerOf } from "./owner.js";
 
 test("auth discovery tells none, OAuth and bearer upstreams apart", async () => {
   let base = "";
@@ -45,7 +45,7 @@ test("auth discovery tells none, OAuth and bearer upstreams apart", async () => 
   base = `http://127.0.0.1:${address.port}`;
   const dir = await mkdtemp(join(tmpdir(), "discover-"));
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
-  const cookie = await signInOwner(daemon.url);
+  const cookie = await ownerOf(daemon);
   try {
     const expected = { open: "none", challenge: "oauth", resource: "oauth", legacy: "oauth", bearer: "bearer", missing: null } as const;
     for (const [next, authType] of Object.entries(expected)) {
