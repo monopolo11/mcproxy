@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -18,10 +18,13 @@ export function ClientCommands({
   name,
   endpoint,
   token,
+  picker,
 }: {
   name: string
   endpoint: string
   token: AccessToken
+  /** Control above the tabs that picks `endpoint`, for tokens that open several. */
+  picker?: ReactNode
 }) {
   const prefs = usePrefs()
   const visible = CLIENT_IDS.filter((id) => !prefs.hiddenClients.includes(id))
@@ -30,6 +33,7 @@ export function ClientCommands({
 
   return (
     <Section title="Add to client">
+      {picker}
       {first === undefined ? (
         <p className="text-muted-foreground">
           Every client is hidden.{" "}
@@ -39,8 +43,8 @@ export function ClientCommands({
         </p>
       ) : (
         <Tabs defaultValue={first}>
-          <div className="flex items-center gap-2">
-            <TabsList aria-label="Client">
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList aria-label="Client" className="max-w-full justify-start overflow-x-auto">
               {visible.map((id) => (
                 <TabsTrigger key={id} value={id}>
                   <ClientLogo id={id} />
@@ -72,7 +76,7 @@ export function ClientCommands({
             return (
               <TabsContent key={id} value={id} className="grid gap-1.5">
                 <div className="relative rounded-lg border bg-field">
-                  <pre className="overflow-x-auto p-3 pr-11 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
+                  <pre className="overflow-x-auto p-3 pr-11 font-mono text-xs leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap">
                     {command.text}
                   </pre>
                   <div className="absolute top-1.5 right-1.5">

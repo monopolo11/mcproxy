@@ -120,19 +120,21 @@ test("profiles API reports denied and failed first authorizations with safe HTML
   assert.ok(address && typeof address !== "string");
   base = `http://127.0.0.1:${address.port}`;
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
+  const { signInOwner } = await import("./owner.js");
+  const cookie = await signInOwner(daemon.url);
   const api = async (path: string, value?: unknown) => {
     const response = await fetch(daemon.url + path, {
       method: value === undefined ? "GET" : "POST",
-      headers: { "X-Mcproxy-Request": "1", "content-type": "application/json" },
+      headers: { "X-Mcproxy-Request": "1", "content-type": "application/json", Cookie: cookie },
       ...(value === undefined ? {} : { body: JSON.stringify(value) }),
     });
     assert.equal(response.status, 200);
     return response.json();
   };
   try {
-    const providerResponse = await fetch(daemon.url + "/api/providers", { method: "POST", headers: { "X-Mcproxy-Request": "1", "content-type": "application/json" }, body: JSON.stringify({ name: "Fixture", slug: "fixture", transport: { type: "http", url: `${base}/mcp` } }) });
+    const providerResponse = await fetch(daemon.url + "/api/providers", { method: "POST", headers: { "X-Mcproxy-Request": "1", "content-type": "application/json", Cookie: cookie }, body: JSON.stringify({ name: "Fixture", slug: "fixture", transport: { type: "http", url: `${base}/mcp` } }) });
     const { provider } = await providerResponse.json();
-    const created = await fetch(`${daemon.url}/api/providers/${provider.id}/profiles`, { method: "POST", headers: { "X-Mcproxy-Request": "1", "content-type": "application/json" }, body: JSON.stringify({ name: "A", slug: "a", auth: { type: "oauth", clientId: "fixture" } }) });
+    const created = await fetch(`${daemon.url}/api/providers/${provider.id}/profiles`, { method: "POST", headers: { "X-Mcproxy-Request": "1", "content-type": "application/json", Cookie: cookie }, body: JSON.stringify({ name: "A", slug: "a", auth: { type: "oauth", clientId: "fixture" } }) });
     const { profile } = await created.json();
     for (const failure of ["error=access_denied&error_description=PRIVATE_PROVIDER_DETAIL", "code=bad"]) {
       const { authorizationUrl } = await api(`/api/profiles/${profile.id}/oauth/start`, {});

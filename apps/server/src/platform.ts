@@ -28,8 +28,8 @@ export const fileCredentials: CredentialStore = {
   },
 };
 export const defaultPort = 7433;
-/** Default loopback port of the listener that `tailscale serve` forwards to. */
-export const defaultTailnetPort = 7434;
+/** Default port of the listener that serves the configured remote origins. */
+export const defaultRemotePort = 7434;
 function parsePort(value: string | undefined, fallback: number, name: string) {
   if (!value) return fallback;
   const port = Number(value);
@@ -42,41 +42,54 @@ export function portFromEnv(value = process.env.PORT): number {
   return parsePort(value, defaultPort, "PORT");
 }
 /**
- * A `tailscale serve` front for the daemon. It forwards to a loopback listener
- * on `port`, separate from the daemon's own, so only requests arriving there
- * are tailnet requests. Those need Host and Origin from `origin` and serve's
- * `Tailscale-User-Login` equal to `user`.
+ * Origins beyond the daemon's own loopback one: a LAN address, a tailnet name
+ * behind `tailscale serve`, a custom domain behind a reverse proxy. They share
+ * one listener, separate from the loopback one, so a request's Host can only
+ * pick among these and never claims the loopback origin.
  */
-export interface Tailnet {
-  origin: string;
-  user: string;
+export interface Remote {
+  /** Bare origins, e.g. `http://192.168.1.20:7434` or `https://box.example.ts.net`. */
+  origins: string[];
+  /** Address the listener binds: `127.0.0.1` behind a proxy, `0.0.0.0` for the LAN. */
+  bind: string;
   port: number;
 }
 /**
- * The tailnet front from MCPROXY_TAILNET_ORIGIN, MCPROXY_TAILNET_USER and the
- * optional MCPROXY_TAILNET_PORT, or undefined when origin and user are unset.
- * Throws when only one is set, the origin is not a bare https origin, or the
- * port is invalid.
+ * The remote listener from MCPROXY_ORIGINS (comma separated), MCPROXY_BIND and
+ * MCPROXY_REMOTE_PORT, or undefined when no origin is set. The older
+ * MCPROXY_TAILNET_ORIGIN and MCPROXY_TAILNET_PORT still count as one origin
+ * and the port. Throws on an origin that is not a bare http(s) origin, a
+ * repeated host, or an invalid port.
  */
-export function tailnetFromEnv(
-  origin = process.env.MCPROXY_TAILNET_ORIGIN,
-  user = process.env.MCPROXY_TAILNET_USER,
-  port = process.env.MCPROXY_TAILNET_PORT,
-): Tailnet | undefined {
-  if (!origin && !user) return undefined;
-  if (!origin || !user)
-    throw new Error(
-      "MCPROXY_TAILNET_ORIGIN and MCPROXY_TAILNET_USER must be set together",
-    );
-  const url = URL.canParse(origin) ? new URL(origin) : undefined;
-  if (url?.protocol !== "https:" || url.origin !== origin.replace(/\/$/, ""))
-    throw new Error(
-      "MCPROXY_TAILNET_ORIGIN must be an https origin, e.g. https://box.example.ts.net",
-    );
+export function remoteFromEnv(env: Record<string, string | undefined> = process.env): Remote | undefined {
+  const listed = [env.MCPROXY_ORIGINS, env.MCPROXY_TAILNET_ORIGIN]
+    .flatMap((value) => value?.split(",") ?? [])
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (!listed.length) return undefined;
+  const origins = listed.map((value) => {
+    const url = URL.canParse(value) ? new URL(value) : undefined;
+    if (
+      !url ||
+      !["http:", "https:"].includes(url.protocol) ||
+      url.origin !== value.replace(/\/$/, "")
+    )
+      throw new Error(
+        `MCPROXY_ORIGINS entries must be bare http(s) origins, e.g. https://box.example.ts.net (got ${value})`,
+      );
+    return url.origin;
+  });
+  const hosts = origins.map((origin) => new URL(origin).host);
+  if (new Set(hosts).size !== hosts.length)
+    throw new Error("MCPROXY_ORIGINS lists the same host twice");
   return {
-    origin: url.origin,
-    user,
-    port: parsePort(port, defaultTailnetPort, "MCPROXY_TAILNET_PORT"),
+    origins,
+    bind: env.MCPROXY_BIND || "127.0.0.1",
+    port: parsePort(
+      env.MCPROXY_REMOTE_PORT || env.MCPROXY_TAILNET_PORT,
+      defaultRemotePort,
+      "MCPROXY_REMOTE_PORT",
+    ),
   };
 }
 export const localPlatform: Platform = {

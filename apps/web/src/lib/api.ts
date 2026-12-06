@@ -89,8 +89,49 @@ export type ToolkitMember = { profileId: string; providerId: string; prefix: str
 export type ToolkitInput = { name: string; slug: string; profileIds: string[] }
 export type ToolkitPatch = { name?: string; profileIds?: string[] }
 
-/** Profiles, toolkits and provider roots (by provider id) each issue a downstream token. */
-export type TokenOwner = { kind: "profile" | "toolkit" | "root"; id: string }
+/** Profiles, toolkits, provider roots (by provider id) and devices each issue a downstream token. */
+export type TokenOwner = { kind: "profile" | "toolkit" | "root" | "device"; id: string }
+
+/** A whole MCP (no profileId, including profiles added later) or one of its profiles. */
+export type AccessTarget = { providerId: string; profileId?: string }
+
+export const ROLES = ["admin", "member"] as const
+/** Admins manage everything; members use the MCPs their targets grant. */
+export type Role = (typeof ROLES)[number]
+
+export type User = {
+  id: string
+  name: string
+  email: string
+  role: Role
+  /** A member's grants; empty for admins, who reach everything. */
+  targets: AccessTarget[]
+  /** How many devices the user has. */
+  devices: number
+  createdAt: string
+}
+export type UserInput = { name: string; email: string; password: string; role: Role; targets: AccessTarget[] }
+export type UserPatch = { role?: Role; password?: string; targets?: AccessTarget[] }
+
+/** A device reaches what its owner reaches, or only its targets within that. */
+export type DeviceAccess = { mode: "owner" } | { mode: "rules"; targets: AccessTarget[] }
+
+/** An MCP client's own token, usable on every endpoint its access allows. */
+export type Device = {
+  id: string
+  name: string
+  userId: string
+  owner: { name: string; email: string }
+  access: DeviceAccess
+  tokenIssuedAt: string
+  createdAt: string
+}
+export type DeviceInput = { name: string; access: DeviceAccess }
+export type DevicePatch = { name?: string; access?: DeviceAccess }
+
+/** Whether the daemon still needs its first account, and where it can be made. */
+export type SetupState = { needed: boolean; local: boolean; localUrl: string }
+export type SetupInput = { name: string; email: string; password: string }
 
 /** JSON Schema object as the upstream sent it; unvalidated, so read it defensively. */
 export type JsonSchema = { [key: string]: unknown }
@@ -138,6 +179,18 @@ function isErrorBody(body: unknown): body is { error: { code: string; message: s
   )
 }
 
+/** Better Auth's own error shape, from `/api/auth/*` routes. */
+function isAuthErrorBody(body: unknown): body is { code: string; message?: string } {
+  return typeof body === "object" && body !== null && "code" in body && typeof body.code === "string"
+}
+
+/** Better Auth's messages, shortened to the product's voice where it matters. */
+function authMessage(body: { code: string; message?: string }) {
+  if (body.code === "INVALID_EMAIL_OR_PASSWORD") return "Wrong email or password."
+  if (body.code === "INVALID_PASSWORD") return "Current password is wrong."
+  return body.message ?? "Request failed."
+}
+
 /**
  * Sends one management request. The response type is declared per endpoint
  * below; `undefined` covers 204 responses.
@@ -170,6 +223,9 @@ export async function request<T>(
     if (isErrorBody(parsed)) {
       throw new ApiError(response.status, parsed.error.code, parsed.error.message)
     }
+    if (isAuthErrorBody(parsed)) {
+      throw new ApiError(response.status, parsed.code.toLowerCase(), authMessage(parsed))
+    }
     // Vite's dev proxy answers 5xx without a JSON body when the daemon is down.
     throw response.status >= 500
       ? new ApiError(response.status, "unreachable", "Cannot reach the mcproxy daemon.")
@@ -188,6 +244,30 @@ const tokenPath = ({ kind, id: ownerId }: TokenOwner) =>
 
 export const api = {
   health: () => request<Health>("GET", "/api/health"),
+
+  setup: () => request<SetupState>("GET", "/api/setup"),
+  /** Creates the first account, an admin; only the loopback origin may. */
+  createOwner: (input: SetupInput) => request<Record<string, never>>("POST", "/api/setup", input),
+  /** Better Auth's email sign-in; sets the session cookie. */
+  signIn: (email: string, password: string) =>
+    request<unknown>("POST", "/api/auth/sign-in/email", { email, password }),
+  signOut: () => request<unknown>("POST", "/api/auth/sign-out", {}),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<unknown>("POST", "/api/auth/change-password", { currentPassword, newPassword }),
+  me: () => request<{ user: User }>("GET", "/api/me"),
+
+  listUsers: () => request<{ users: User[] }>("GET", "/api/users"),
+  createUser: (input: UserInput) => request<{ user: User }>("POST", "/api/users", input),
+  updateUser: (userId: string, patch: UserPatch) =>
+    request<{ user: User }>("PATCH", `/api/users/${id(userId)}`, patch),
+  deleteUser: (userId: string) => request<undefined>("DELETE", `/api/users/${id(userId)}`),
+
+  listDevices: () => request<{ devices: Device[] }>("GET", "/api/devices"),
+  createDevice: (input: DeviceInput) =>
+    request<{ device: Device; accessToken: string }>("POST", "/api/devices", input),
+  updateDevice: (deviceId: string, patch: DevicePatch) =>
+    request<{ device: Device }>("PATCH", `/api/devices/${id(deviceId)}`, patch),
+  deleteDevice: (deviceId: string) => request<undefined>("DELETE", `/api/devices/${id(deviceId)}`),
 
   update: () => request<UpdateStatus>("GET", "/api/update"),
   setUpdateChannel: (channel: UpdateChannel) =>

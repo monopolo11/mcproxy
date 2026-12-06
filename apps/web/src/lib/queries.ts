@@ -1,6 +1,11 @@
-import { queryOptions, useMutation, useQueryClient } from "@tanstack/react-query"
+import { queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   api,
+  type DeviceInput,
+  type DevicePatch,
+  type SetupInput,
+  type UserInput,
+  type UserPatch,
   type Profile,
   type ProfileInput,
   type ProfilePatch,
@@ -168,7 +173,14 @@ export function useDeleteProfile() {
 }
 
 export function useRotateToken() {
-  return useMutation({ gcTime: 0, mutationFn: (owner: TokenOwner) => api.rotateToken(owner) })
+  const client = useQueryClient()
+  return useMutation({
+    gcTime: 0,
+    mutationFn: (owner: TokenOwner) => api.rotateToken(owner),
+    // A device page shows when its token was issued.
+    onSuccess: (_, owner) =>
+      owner.kind === "device" ? client.invalidateQueries({ queryKey: devicesQuery.queryKey }) : undefined,
+  })
 }
 
 /** Fetches the current token on demand; the caller keeps it in component state. */
@@ -226,5 +238,144 @@ export function useDeleteToolkit() {
   return useMutation({
     mutationFn: (toolkit: Toolkit) => api.deleteToolkit(toolkit.id),
     onSuccess: () => client.invalidateQueries({ queryKey: toolkitsQuery.queryKey }),
+  })
+}
+
+/**
+ * First-run state; once an account exists it never changes back. A remote
+ * origin waits for the owner to be made on loopback, so it checks again.
+ */
+export const setupQuery = queryOptions({
+  queryKey: ["setup"],
+  queryFn: api.setup,
+  staleTime: Infinity,
+  retry: false,
+  refetchInterval: (query) => (query.state.data?.needed && !query.state.data.local ? 5_000 : false),
+})
+
+/** The signed-in user. A 401 means signed out; the app shell shows sign-in. */
+export const meQuery = queryOptions({
+  queryKey: ["me"],
+  queryFn: async () => (await api.me()).user,
+  retry: false,
+  staleTime: 30_000,
+})
+
+/** True when the signed-in user is an admin; false while unknown. */
+export function useIsAdmin() {
+  return useQuery(meQuery).data?.role === "admin"
+}
+
+/** Signing in or out changes everything the daemon shows, so every query restarts. */
+function useResetSession() {
+  const client = useQueryClient()
+  return async () => {
+    // `me` stays so the gate keeps its observer; refetching it switches screens.
+    client.removeQueries({ predicate: (query) => !["setup", "health", "me"].includes(String(query.queryKey[0])) })
+    await client.refetchQueries({ queryKey: meQuery.queryKey })
+  }
+}
+
+export function useSignIn() {
+  const reset = useResetSession()
+  return useMutation({
+    gcTime: 0,
+    mutationFn: ({ email, password }: { email: string; password: string }) => api.signIn(email, password),
+    onSuccess: reset,
+  })
+}
+
+export function useSignOut() {
+  const reset = useResetSession()
+  return useMutation({ mutationFn: api.signOut, onSuccess: reset })
+}
+
+export function useChangePassword() {
+  return useMutation({
+    gcTime: 0,
+    mutationFn: ({ current, next }: { current: string; next: string }) => api.changePassword(current, next),
+  })
+}
+
+/**
+ * Creates the owner, then signs in as them. Setup is marked done as soon as
+ * the account exists, so a failed sign-in lands on the sign-in screen rather
+ * than inviting a second setup.
+ */
+export function useCreateOwner() {
+  const client = useQueryClient()
+  const reset = useResetSession()
+  return useMutation({
+    gcTime: 0,
+    mutationFn: async (input: SetupInput) => {
+      await api.createOwner(input)
+      client.setQueryData(setupQuery.queryKey, (state) => state && { ...state, needed: false })
+      await api.signIn(input.email, input.password).finally(reset)
+    },
+  })
+}
+
+export const usersQuery = queryOptions({
+  queryKey: ["users"],
+  queryFn: async () => (await api.listUsers()).users,
+})
+
+export function useCreateUser() {
+  const client = useQueryClient()
+  return useMutation({
+    gcTime: 0,
+    mutationFn: (input: UserInput) => api.createUser(input),
+    onSuccess: () => client.invalidateQueries({ queryKey: usersQuery.queryKey }),
+  })
+}
+
+export function useUpdateUser() {
+  const client = useQueryClient()
+  return useMutation({
+    gcTime: 0,
+    mutationFn: ({ id, patch }: { id: string; patch: UserPatch }) => api.updateUser(id, patch),
+    onSuccess: ({ user }) => {
+      client.setQueryData(usersQuery.queryKey, (list) => list?.map((item) => (item.id === user.id ? user : item)))
+      return client.invalidateQueries({ queryKey: meQuery.queryKey })
+    },
+  })
+}
+
+export function useDeleteUser() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api.deleteUser(id),
+    onSuccess: () => client.invalidateQueries({ queryKey: usersQuery.queryKey }),
+  })
+}
+
+export const devicesQuery = queryOptions({
+  queryKey: ["devices"],
+  queryFn: async () => (await api.listDevices()).devices,
+})
+
+export function useCreateDevice() {
+  const client = useQueryClient()
+  return useMutation({
+    gcTime: 0,
+    mutationFn: (input: DeviceInput) => api.createDevice(input),
+    onSuccess: () => client.invalidateQueries({ queryKey: devicesQuery.queryKey }),
+  })
+}
+
+export function useUpdateDevice() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, patch }: { id: string; patch: DevicePatch }) => api.updateDevice(id, patch),
+    onSuccess: ({ device }) =>
+      client.setQueryData(devicesQuery.queryKey, (list) => list?.map((item) => (item.id === device.id ? device : item))),
+  })
+}
+
+export function useDeleteDevice() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (id: string) => api.deleteDevice(id),
+    onSuccess: () => client.invalidateQueries({ queryKey: devicesQuery.queryKey }),
   })
 }

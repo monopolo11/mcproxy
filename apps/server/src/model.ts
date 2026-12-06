@@ -75,6 +75,40 @@ export const toolkitPatch = z.object({
   name: name.optional(),
   profileIds: profileIds.optional(),
 });
+const id = z.string().min(1).max(64);
+/** A whole MCP (no profileId, including profiles added later) or one of its profiles. */
+export const accessTarget = z.object({ providerId: id, profileId: id.optional() });
+const targets = z.array(accessTarget).max(256);
+/** A device reaches what its owner reaches, or only its targets within that. */
+export const deviceAccess = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("owner") }),
+  z.object({ mode: z.literal("rules"), targets }),
+]);
+export const deviceInput = z.object({ name, access: deviceAccess });
+export const devicePatch = z.object({
+  name: name.optional(),
+  access: deviceAccess.optional(),
+});
+/** Admins manage everything; members use the MCPs their targets grant. */
+export const roles = ["admin", "member"] as const;
+const email = z.email().max(254);
+const password = z.string().min(8).max(128);
+export const setupInput = z.object({ name, email, password });
+export const userInput = z.object({
+  name,
+  email,
+  password,
+  role: z.enum(roles),
+  targets,
+});
+export const userPatch = z.object({
+  role: z.enum(roles).optional(),
+  password: password.optional(),
+  targets: targets.optional(),
+});
+export type AccessTarget = z.infer<typeof accessTarget>;
+export type DeviceAccess = z.infer<typeof deviceAccess>;
+export type Role = (typeof roles)[number];
 export type AuthInput = z.infer<typeof authInput>;
 export type ProviderInput = z.infer<typeof providerInput>;
 export class AppError extends Error {

@@ -234,3 +234,17 @@ export function toProfilePatch(values: ProfileFormValues): ProfilePatch {
 export const toolkitFormSchema = z.object({ name, slug, profileIds: z.array(z.string()) })
 
 export type ToolkitFormValues = z.input<typeof toolkitFormSchema>
+
+// Accounts and devices -------------------------------------------------------
+
+const email = z.email("Enter an email address").max(254, "254 characters max")
+/** Better Auth's limits on the daemon: 8 to 128 characters. */
+const password = z.string().min(8, "8 characters min").max(128, "128 characters max")
+
+export const signInFormSchema = z.object({ email, password: z.string().min(1, "Required") })
+export const setupFormSchema = z.object({ name, email, password })
+export const passwordFormSchema = z.object({ current: z.string().min(1, "Required"), next: password })
+export const userFormSchema = z.object({ name, email, password, role: z.enum(["admin", "member"]) })
+export const deviceFormSchema = z.object({ name })
+/** Optional new password when editing a user; empty keeps the current one. */
+export const newPasswordSchema = z.union([z.literal(""), password])

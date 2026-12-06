@@ -76,9 +76,9 @@ export function AccessTokenField({
   onRotated?: () => void
 }) {
   return (
-    <div className="grid w-full gap-1.5">
+    <div className="grid w-full grid-cols-[minmax(0,1fr)] gap-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex h-8 min-w-0 flex-1 items-center gap-0.5 border-b border-input bg-field pr-0.5 pl-3 sm:max-w-xl">
+        <div className="flex h-8 min-w-0 flex-1 basis-48 items-center gap-0.5 border-b border-input bg-field pr-0.5 pl-3 sm:max-w-xl">
           <code className="min-w-0 flex-1 truncate font-mono text-xs">
             {token.token ?? (
               <>

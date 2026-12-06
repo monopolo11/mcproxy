@@ -46,7 +46,7 @@ export function PageHeader({
 export function PageBody({ children }: { children: ReactNode }) {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="grid max-w-4xl gap-6 p-5">{children}</div>
+      <div className="grid max-w-4xl grid-cols-[minmax(0,1fr)] gap-6 p-5">{children}</div>
     </div>
   )
 }
@@ -54,7 +54,7 @@ export function PageBody({ children }: { children: ReactNode }) {
 /** Titled block of a page body. */
 export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section aria-label={title} className="grid gap-1.5">
+    <section aria-label={title} className="grid grid-cols-[minmax(0,1fr)] gap-1.5">
       <h2 className="text-xs font-semibold">{title}</h2>
       {children}
     </section>
@@ -68,7 +68,7 @@ export function Rows({ children }: { children: ReactNode }) {
 
 export function Row({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
-    <div className="grid min-h-10 items-center gap-x-4 gap-y-1 px-3.5 py-1.5 sm:grid-cols-[150px_1fr]">
+    <div className="grid min-h-10 items-center gap-x-4 gap-y-1 px-3.5 py-1.5 grid-cols-[minmax(0,1fr)] sm:grid-cols-[150px_minmax(0,1fr)]">
       <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd className="flex min-w-0 flex-wrap items-center gap-1.5">{children}</dd>
     </div>

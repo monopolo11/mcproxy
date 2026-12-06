@@ -22,6 +22,13 @@ import { logger, reason } from "./log.js";
 
 const log = logger("toolkit");
 
+/** Which profiles a group serves and under which prefixes, for comparing. */
+const membersKey = (members: readonly GroupMember[]) =>
+  members
+    .map((m) => `${m.profile.id}:${m.prefix}`)
+    .sort()
+    .join(",");
+
 /** One member of a group inside one downstream session. */
 interface Member extends GroupMember {
   /** Lazily opened upstream; dropped on failure so the next request retries. */
@@ -31,6 +38,8 @@ interface Member extends GroupMember {
 }
 interface Session {
   groupId: string;
+  /** Whose token opened it: `endpoint` or `device:<id>`; only they may use it. */
+  principal: string;
   log: Group["log"];
   members: Member[];
   down: DownstreamTransport;
@@ -77,6 +86,13 @@ export class ToolkitSessions {
       why,
     );
   }
+  /** Sessions opened by one principal, optionally only on one group. */
+  async closePrincipal(principal: string, why: CloseReason, groupId?: string) {
+    await this.closeWhere(
+      (s) => s.principal === principal && (!groupId || s.groupId === groupId),
+      why,
+    );
+  }
   private async closeWhere(match: (s: Session) => boolean, why: CloseReason) {
     await Promise.all(
       [...this.sessions]
@@ -93,6 +109,7 @@ export class ToolkitSessions {
   }
   async handle(
     group: Group,
+    principal: string,
     req: IncomingMessage,
     res: ServerResponse,
     body: unknown,
@@ -103,8 +120,14 @@ export class ToolkitSessions {
     if (Array.isArray(header))
       throw new AppError("invalid_session", "Invalid session");
     let session = header ? this.sessions.get(header) : undefined;
-    if (header && (!session || session.groupId !== group.id))
+    if (header && (!session || session.groupId !== group.id || session.principal !== principal))
       throw new AppError("invalid_session", "Session not found", 404);
+    // Members or prefixes moved under an open session (a grant revoked, a profile
+    // deleted elsewhere in the group): it ends, and the client initializes again.
+    if (header && session && membersKey(session.members) !== membersKey(group.members())) {
+      await this.close(header, "members-changed");
+      throw new AppError("invalid_session", "Session not found", 404);
+    }
     let created: string | undefined;
     if (!session) {
       if (req.method !== "POST" || !isInitializeRequest(body))
@@ -116,7 +139,7 @@ export class ToolkitSessions {
       if (this.sessions.size + this.proxy.sessions.size >= 256)
         throw new AppError("session_limit", "Too many sessions", 503);
       const id = randomUUID();
-      session = this.create(id, group);
+      session = this.create(id, group, principal);
       this.sessions.set(id, session);
       created = id;
       try {
@@ -148,7 +171,7 @@ export class ToolkitSessions {
     if (req.method === "DELETE" && header)
       await this.close(header, "client-closed");
   }
-  private create(id: string, group: Group): Session {
+  private create(id: string, group: Group, principal: string): Session {
     const members: Member[] = group
       .members()
       .map((member) => ({ ...member, tools: new Map() }));
@@ -162,6 +185,7 @@ export class ToolkitSessions {
     };
     const session: Session = {
       groupId: group.id,
+      principal,
       log: group.log,
       members,
       down,

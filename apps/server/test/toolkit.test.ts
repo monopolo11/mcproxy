@@ -6,14 +6,16 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createProxyServer } from "../src/server.js";
+import { signInOwner } from "./owner.js";
 
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "mcproxy-toolkit-"));
   const daemon = await createProxyServer({ stateDir: dir, port: 0 });
+  const cookie = await signInOwner(daemon.url);
   async function api(path: string, method = "GET", value?: unknown) {
     const response = await fetch(daemon.url + path, {
       method,
-      headers: { "X-Mcproxy-Request": "1", "Content-Type": "application/json" },
+      headers: { "X-Mcproxy-Request": "1", "Content-Type": "application/json", Cookie: cookie },
       ...(value ? { body: JSON.stringify(value) } : {}),
     });
     const data = response.status === 204 ? undefined : await response.json();
@@ -34,6 +36,7 @@ async function setup() {
   }
   return {
     daemon,
+    cookie,
     api,
     stdio,
     profile,
@@ -158,7 +161,7 @@ test("toolkits merge member tools under provider or provider_profile prefixes be
 
     // Token reveal needs the marker; rotation invalidates the old token.
     assert.equal(
-      (await fetch(`${env.daemon.url}/api/toolkits/${kit.id}/token`)).status,
+      (await fetch(`${env.daemon.url}/api/toolkits/${kit.id}/token`, { headers: { Cookie: env.cookie } })).status,
       403,
     );
     assert.equal(

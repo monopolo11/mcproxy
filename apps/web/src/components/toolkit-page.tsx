@@ -3,11 +3,12 @@ import { Link, useNavigate } from "@tanstack/react-router"
 import { ChevronRightIcon, PencilIcon, Trash2Icon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { absoluteEndpoint, errorMessage, type Profile, type Provider, type Toolkit } from "@/lib/api"
-import { profilesQuery, providersQuery, toolkitsQuery, useDeleteToolkit } from "@/lib/queries"
+import { profilesQuery, providersQuery, toolkitsQuery, useDeleteToolkit, useIsAdmin } from "@/lib/queries"
 import { AccessTokenField, useAccessToken } from "./access-token"
 import { ClientCommands } from "./client-commands"
 import { ConfirmDialog } from "./confirm-dialog"
 import { CopyButton } from "./copy-button"
+import { DeviceTokenHint } from "./device-hint"
 import { Notice } from "./notice"
 import { ListGroup, Page, PageBody, PageHeader, Row, Rows, Section } from "./page"
 import { ProfileStatus } from "./status"
@@ -39,6 +40,7 @@ export function ToolkitPage({ toolkitId }: { toolkitId: string }) {
 type Resolved = { profileId: string; prefix: string; provider?: Provider; profile?: Profile }
 
 function ToolkitDetail({ toolkit }: { toolkit: Toolkit }) {
+  const admin = useIsAdmin()
   const navigate = useNavigate()
   const remove = useDeleteToolkit()
   const owner = { kind: "toolkit", id: toolkit.id, name: toolkit.name } as const
@@ -63,31 +65,33 @@ function ToolkitDetail({ toolkit }: { toolkit: Toolkit }) {
           </span>
         }
         actions={
-          <>
-            <ToolkitDialog
-              mode={{ kind: "edit", toolkit }}
-              trigger={
-                <Button variant="outline" size="sm">
-                  <PencilIcon /> Edit
-                </Button>
-              }
-            />
-            <ConfirmDialog
-              trigger={
-                <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive">
-                  <Trash2Icon /> Delete
-                </Button>
-              }
-              title={`Delete ${toolkit.name}?`}
-              description="Its endpoint and access token stop working and open sessions close. Member profiles are kept."
-              confirmLabel="Delete toolkit"
-              pendingLabel="Deleting"
-              onConfirm={async () => {
-                await remove.mutateAsync(toolkit)
-                await navigate({ to: "/" })
-              }}
-            />
-          </>
+          admin ? (
+            <>
+              <ToolkitDialog
+                mode={{ kind: "edit", toolkit }}
+                trigger={
+                  <Button variant="outline" size="sm">
+                    <PencilIcon /> Edit
+                  </Button>
+                }
+              />
+              <ConfirmDialog
+                trigger={
+                  <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive">
+                    <Trash2Icon /> Delete
+                  </Button>
+                }
+                title={`Delete ${toolkit.name}?`}
+                description="Its endpoint and access token stop working and open sessions close. Member profiles are kept."
+                confirmLabel="Delete toolkit"
+                pendingLabel="Deleting"
+                onConfirm={async () => {
+                  await remove.mutateAsync(toolkit)
+                  await navigate({ to: "/" })
+                }}
+              />
+            </>
+          ) : undefined
         }
       />
       <PageBody>
@@ -100,7 +104,12 @@ function ToolkitDetail({ toolkit }: { toolkit: Toolkit }) {
               <CopyButton value={endpoint} label="Copy endpoint" />
             </Row>
             <Row label="Access token">
-              <AccessTokenField owner={owner} token={token} />
+              {admin ? <AccessTokenField owner={owner} token={token} /> : <DeviceTokenHint
+                  endpoint={`toolkit:${toolkit.id}`}
+                  opens={(reach) =>
+                    toolkit.members.some((m) => reach.profile({ id: m.profileId, providerId: m.providerId }))
+                  }
+                />}
             </Row>
             {members.length > 0 ? (
               <Row label="Tools">
@@ -113,13 +122,15 @@ function ToolkitDetail({ toolkit }: { toolkit: Toolkit }) {
                 />
               </Row>
             ) : null}
-            <Row label="Token issued">
-              <time dateTime={toolkit.tokenIssuedAt}>{new Date(toolkit.tokenIssuedAt).toLocaleString()}</time>
-            </Row>
+            {admin ? (
+              <Row label="Token issued">
+                <time dateTime={toolkit.tokenIssuedAt}>{new Date(toolkit.tokenIssuedAt).toLocaleString()}</time>
+              </Row>
+            ) : null}
           </Rows>
         </Section>
 
-        <ClientCommands name={toolkit.slug} endpoint={endpoint} token={token} />
+        {admin ? <ClientCommands name={toolkit.slug} endpoint={endpoint} token={token} /> : null}
 
         <Section title="Profiles">
           {members.length === 0 ? (

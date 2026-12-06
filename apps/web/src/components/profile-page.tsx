@@ -5,11 +5,12 @@ import { Button } from "@/components/ui/button"
 import { absoluteEndpoint, errorMessage, type Profile, type Provider } from "@/lib/api"
 import { clientServerName } from "@/lib/clients"
 import { AUTH_LABELS } from "@/lib/forms"
-import { profilesQuery, providersQuery, useDeleteProfile, useTestProfile } from "@/lib/queries"
+import { profilesQuery, providersQuery, useDeleteProfile, useIsAdmin, useTestProfile } from "@/lib/queries"
 import { AccessTokenField, useAccessToken } from "./access-token"
 import { ClientCommands } from "./client-commands"
 import { ConfirmDialog } from "./confirm-dialog"
 import { CopyButton } from "./copy-button"
+import { DeviceTokenHint } from "./device-hint"
 import { Notice } from "./notice"
 import { OAuthControl } from "./oauth-control"
 import { Page, PageBody, PageHeader, Row, Rows, Section } from "./page"
@@ -40,7 +41,58 @@ export function ProfilePage({ providerId, profileId }: { providerId: string; pro
   return <ProfileDetail key={profile.id} provider={provider} profile={profile} />
 }
 
+/** Admins manage the profile and its endpoint token; members see it and use a device token. */
 function ProfileDetail({ provider, profile }: { provider: Provider; profile: Profile }) {
+  return useIsAdmin() ? <ManagedProfile provider={provider} profile={profile} /> : <SharedProfile provider={provider} profile={profile} />
+}
+
+function SharedProfile({ provider, profile }: { provider: Provider; profile: Profile }) {
+  const endpoint = absoluteEndpoint(profile.endpoint)
+  return (
+    <Page>
+      <PageHeader
+        crumbs={[
+          <Link key="provider" to="/providers/$providerId" params={{ providerId: provider.id }} className="hover:text-foreground">
+            {provider.name}
+          </Link>,
+          profile.name,
+        ]}
+        status={
+          <span className="text-xs text-muted-foreground">
+            <ProfileStatus status={profile.status} showLabel />
+          </span>
+        }
+      />
+      <PageBody>
+        <Section title="Downstream">
+          <Rows>
+            <Row label="Endpoint">
+              <code className="min-w-0 truncate font-mono text-xs" title={endpoint}>
+                {endpoint}
+              </code>
+              <CopyButton value={endpoint} label="Copy endpoint" />
+            </Row>
+            <Row label="Access token">
+              <DeviceTokenHint opens={(reach) => reach.profile(profile)} endpoint={`profile:${profile.id}`} />
+            </Row>
+          </Rows>
+        </Section>
+        <Section title="Upstream">
+          <Rows>
+            <Row label="Credentials">
+              <span>{AUTH_LABELS[profile.authType]}</span>
+            </Row>
+            <Row label="Tools">
+              <ToolsSheet sources={[{ profileId: profile.id }]} />
+            </Row>
+          </Rows>
+        </Section>
+      </PageBody>
+    </Page>
+  )
+}
+
+function ManagedProfile({ provider, profile }: { provider: Provider; profile: Profile }) {
   const navigate = useNavigate()
   const remove = useDeleteProfile()
   const test = useTestProfile()
