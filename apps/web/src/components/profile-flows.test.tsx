@@ -39,6 +39,10 @@ beforeEach(() => {
   vi.spyOn(api, "listProviders").mockResolvedValue({ providers: [provider] })
   vi.spyOn(api, "listProfiles").mockResolvedValue({ profiles: [profile] })
   vi.spyOn(api, "discoverAuth").mockResolvedValue({ authType: null })
+  // These flows are an admin's: endpoint tokens and client commands are admin-only.
+  vi.spyOn(api, "me").mockResolvedValue({
+    user: { id: "admin", name: "Admin", email: "admin@example.com", role: "admin", targets: [], devices: 0, createdAt: "2026-10-27" },
+  })
 })
 afterEach(async () => {
   await act(async () => root.unmount())

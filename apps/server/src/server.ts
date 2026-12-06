@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
 import { Context, Effect, Exit, Scope } from "effect";
 import { ZodError } from "zod";
+import { isAPIError } from "better-auth/api";
 import {
   AppError,
   providerInput,
@@ -18,14 +19,21 @@ import {
   toolkitInput,
   toolkitPatch,
   compatible,
+  deviceInput,
+  devicePatch,
+  setupInput,
+  userInput,
+  userPatch,
 } from "./model.js";
-import { Store, hash } from "./store.js";
+import { Store, hash, type Group } from "./store.js";
+import { Access, type Reach } from "./access.js";
+import { Auths, authSecret, clientAddress, handleAuth, isPublicAuthRoute, requestHeaders } from "./auth.js";
 import {
   defaultPort,
   localPlatform,
   Vault,
   type Platform,
-  type Tailnet,
+  type Remote,
 } from "./platform.js";
 import { OAuth } from "./oauth.js";
 import { discoverAuth } from "./discover.js";
@@ -41,8 +49,8 @@ export interface ServerOptions {
   platform?: Platform;
   webDir?: string;
   devOrigin?: string;
-  /** Opens a second loopback listener for `tailscale serve` to forward to. */
-  tailnet?: Tailnet;
+  /** Opens a second listener for LAN, tailnet and custom-domain origins. */
+  remote?: Remote;
   /** Enables `/api/update`; the daemon passes `gitSource`, tests a fake. */
   updates?: UpdateSource;
 }
@@ -57,7 +65,8 @@ const json = (res: ServerResponse, status: number, value?: unknown) => {
   });
   res.end(value === undefined ? undefined : JSON.stringify(value));
 };
-async function body(req: IncomingMessage) {
+/** The request body, up to 1 MiB. */
+async function raw(req: IncomingMessage) {
   let length = 0;
   const chunks: Buffer[] = [];
   for await (const raw of req) {
@@ -67,8 +76,12 @@ async function body(req: IncomingMessage) {
       throw new AppError("body_too_large", "Request body exceeds 1 MiB", 413);
     chunks.push(chunk);
   }
+  return Buffer.concat(chunks);
+}
+async function body(req: IncomingMessage) {
+  const data = await raw(req);
   try {
-    return JSON.parse(Buffer.concat(chunks).toString()) as unknown;
+    return JSON.parse(data.toString()) as unknown;
   } catch {
     throw new AppError("invalid_json", "Invalid JSON");
   }
@@ -98,7 +111,21 @@ export async function createProxyServer(options: ServerOptions = {}) {
       async () => new Store(stateDir, new Vault(key)),
       async (s) => s.close(),
     );
+    const access = new Access(store);
     let base = "";
+    const devOrigin = options.devOrigin ?? "http://127.0.0.1:5173";
+    // The local development UI signs in through the loopback origin's instance.
+    const auths = new Auths(store.sqlite, authSecret(key), (origin) =>
+      origin === base ? [devOrigin] : [],
+    );
+    let settingUp: Promise<unknown> = Promise.resolve();
+    /** Runs role changes and removals one at a time, so the last-admin check holds. */
+    let adminQueue: Promise<unknown> = Promise.resolve();
+    const adminChanges = <T>(change: () => Promise<T>) => {
+      const run = adminQueue.then(change);
+      adminQueue = run.catch(() => {});
+      return run;
+    };
     const oauth = new OAuth(store, () => base);
     const proxy = await acquire(
       async () => new ProxySessions(store, oauth),
@@ -118,6 +145,14 @@ export async function createProxyServer(options: ServerOptions = {}) {
     /** Profile sessions and any toolkit or root session that includes the profile. */
     const closeProfile = (id: string, why: CloseReason) =>
       Promise.all([proxy.closeProfile(id, why), toolkits.closeProfile(id, why)]);
+    /** Every MCP session opened with these devices' tokens. */
+    const closeDevices = (ids: string[], why: CloseReason) =>
+      Promise.all(
+        ids.flatMap((id) => [
+          proxy.closePrincipal(`device:${id}`, why),
+          toolkits.closePrincipal(`device:${id}`, why),
+        ]),
+      );
     /** Finishes a pending authorization from callback parameters, redirected or pasted. */
     const completeAuthorization = async (params: URLSearchParams) => {
       const state = params.get("state");
@@ -132,9 +167,9 @@ export async function createProxyServer(options: ServerOptions = {}) {
       Context.add(ProxyService, proxy),
     );
     const run = Effect.runPromiseWith(runtime);
-    // One handler per listener: whether a request came through the tailnet
-    // front is decided by the socket it arrived on, never by its headers.
-    const listener = (front?: Tailnet) => (req: IncomingMessage, res: ServerResponse) => {
+    // One handler per listener: whether a request came through the remote
+    // listener is decided by the socket it arrived on, never by its headers.
+    const listener = (front?: Remote) => (req: IncomingMessage, res: ServerResponse) => {
       void run(
         Effect.gen(function* () {
           const storage = yield* Storage;
@@ -147,6 +182,12 @@ export async function createProxyServer(options: ServerOptions = {}) {
                   ? error
                   : error instanceof ZodError
                     ? new AppError("validation", "Invalid request fields")
+                    : isAPIError(error)
+                      ? new AppError(
+                          typeof error.body?.code === "string" ? error.body.code.toLowerCase() : "auth_failed",
+                          error.body?.message ?? "Request failed",
+                          error.statusCode,
+                        )
                     : error instanceof Error &&
                         "code" in error &&
                         String(error.code).startsWith("SQLITE_CONSTRAINT")
@@ -179,49 +220,83 @@ export async function createProxyServer(options: ServerOptions = {}) {
       });
     };
     const server = createServer(listener());
+    /** A group served only with the members `reach` allows; prefixes stay those of the full group. */
+    const narrow = (group: Group, reach: Reach | undefined): Group =>
+      reach ? { ...group, members: () => group.members().filter((m) => reach.profile(m.profile)) } : group;
     async function handle(
       storage: Store,
       sessions: ProxySessions,
       req: IncomingMessage,
       res: ServerResponse,
-      front: Tailnet | undefined,
+      front: Remote | undefined,
     ) {
+      // The loopback listener answers only for its own origin; the remote one
+      // for whichever configured origin the Host names.
       const host = req.headers.host;
-      if (host !== new URL(front?.origin ?? base).host)
-        throw new AppError("invalid_host", "Invalid Host", 403);
-      // tailscale serve overwrites this header with the calling device's
-      // signed-in user, so it cannot be spoofed through the tailnet listener.
-      if (front && req.headers["tailscale-user-login"] !== front.user)
-        throw new AppError("tailnet_user", "Tailscale user not allowed", 403);
-      const origin = req.headers.origin;
-      const allowedOrigins = front
-        ? [front.origin]
-        : [base, options.devOrigin ?? "http://127.0.0.1:5173"];
-      if (origin && !allowedOrigins.includes(origin))
+      const origin = front
+        ? front.origins.find((o) => new URL(o).host === host)
+        : host === new URL(base).host
+          ? base
+          : undefined;
+      if (!origin) throw new AppError("invalid_host", "Invalid Host", 403);
+      const allowedOrigins = front ? [origin] : [base, devOrigin];
+      if (req.headers.origin && !allowedOrigins.includes(req.headers.origin))
         throw new AppError("invalid_origin", "Origin not allowed", 403);
       res.setHeader("Referrer-Policy", "no-referrer");
       res.setHeader(
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
       );
-      const url = new URL(req.url ?? "/", base);
+      const url = new URL(req.url ?? "/", origin);
       const parts = url.pathname.split("/").filter(Boolean);
       const method = req.method;
-      const authorize = (tokenHash: string, subject: string) => {
+      /**
+       * Who calls an MCP endpoint: the endpoint's own token, or a device token.
+       * Devices carry their reach and a principal that pins their sessions.
+       */
+      const caller = (tokenHash: string, subject: string) => {
         const supplied = req.headers.authorization?.match(
           /^Bearer ([A-Za-z0-9_-]+)$/,
         )?.[1];
-        if (
-          !supplied ||
-          !timingSafeEqual(Buffer.from(hash(supplied)), Buffer.from(tokenHash))
-        )
+        const own =
+          supplied !== undefined &&
+          timingSafeEqual(Buffer.from(hash(supplied)), Buffer.from(tokenHash));
+        const device = supplied && !own ? access.deviceByToken(supplied) : undefined;
+        if (!own && !device)
           throw new AppError(
             "unauthorized",
-            `A valid ${subject} bearer token is required`,
+            `A valid ${subject} or device bearer token is required`,
             401,
           );
         if (!["GET", "POST", "DELETE"].includes(method ?? ""))
           throw new AppError("method_not_allowed", "Method not allowed", 405);
+        return device
+          ? { principal: `device:${device.id}`, reach: access.deviceReach(device) }
+          : { principal: "endpoint", reach: undefined };
+      };
+      const denied = () =>
+        new AppError("forbidden", "This device is not allowed to use this endpoint", 403);
+      /**
+       * Authenticates, reads the body, then authenticates again: access can be
+       * revoked while a body arrives, and the session must use the access of now.
+       * `allows` says whether a device's reach opens this endpoint.
+       */
+      const admit = async (
+        /** The endpoint's current token hash, read again after the body: it may rotate or go away meanwhile. */
+        tokenHash: () => string | undefined,
+        subject: string,
+        allows: (reach: Reach) => boolean,
+      ) => {
+        const check = () => {
+          const current = tokenHash();
+          if (current === undefined) throw new AppError("not_found", "Endpoint not found", 404);
+          const who = caller(current, subject);
+          if (who.reach && !allows(who.reach)) throw denied();
+          return who;
+        };
+        check();
+        const payload = method === "POST" ? await body(req) : undefined;
+        return { ...check(), payload };
       };
       if (parts[0] === "mcps") {
         const provider = storage
@@ -230,13 +305,13 @@ export async function createProxyServer(options: ServerOptions = {}) {
         if (provider && parts.length === 2) {
           const root = storage.root(provider.id);
           if (!root) throw new AppError("not_found", "Endpoint not found", 404);
-          authorize(root.tokenHash, "root");
-          await toolkits.handle(
-            storage.rootGroup(provider),
-            req,
-            res,
-            method === "POST" ? await body(req) : undefined,
+          const full = storage.rootGroup(provider);
+          const { principal, reach, payload } = await admit(
+            () => storage.root(provider.id)?.tokenHash,
+            "root",
+            (r) => full.members().some((m) => r.profile(m.profile)),
           );
+          await toolkits.handle(narrow(full, reach), principal, req, res, payload);
           return;
         }
         const profile =
@@ -244,26 +319,25 @@ export async function createProxyServer(options: ServerOptions = {}) {
           storage.allProfiles(provider.id).find((p) => p.slug === parts[2]);
         if (!profile || parts.length !== 3)
           throw new AppError("not_found", "Endpoint not found", 404);
-        authorize(profile.tokenHash, "profile");
-        await sessions.handle(
-          profile,
-          req,
-          res,
-          method === "POST" ? await body(req) : undefined,
+        const { principal, payload } = await admit(
+          () => storage.allProfiles(profile.providerId).find((p) => p.id === profile.id)?.tokenHash,
+          "profile",
+          (r) => r.profile(profile),
         );
+        await sessions.handle(profile, principal, req, res, payload);
         return;
       }
       if (parts[0] === "toolkits") {
         const toolkit = storage.allToolkits().find((t) => t.slug === parts[1]);
         if (!toolkit || parts.length !== 2)
           throw new AppError("not_found", "Endpoint not found", 404);
-        authorize(toolkit.tokenHash, "toolkit");
-        await toolkits.handle(
-          storage.toolkitGroup(toolkit),
-          req,
-          res,
-          method === "POST" ? await body(req) : undefined,
+        const full = storage.toolkitGroup(toolkit);
+        const { principal, reach, payload } = await admit(
+          () => storage.allToolkits().find((t) => t.id === toolkit.id)?.tokenHash,
+          "toolkit",
+          (r) => full.members().some((m) => r.profile(m.profile)),
         );
+        await toolkits.handle(narrow(full, reach), principal, req, res, payload);
         return;
       }
       if (url.pathname === "/oauth/callback" && method === "GET") {
@@ -311,7 +385,67 @@ export async function createProxyServer(options: ServerOptions = {}) {
           });
           return;
         }
+        const auth = auths.for(origin);
+        if (parts[1] === "auth") {
+          if (!isPublicAuthRoute(url.pathname))
+            throw new AppError("not_found", "Route not found", 404);
+          if (url.pathname === "/api/auth/sign-in/email" && !auths.signInAllowed(req, clientAddress(req, !!front)))
+            throw new AppError("too_many_requests", "Too many sign-in attempts. Try again in a minute", 429);
+          await handleAuth(auth, origin, req, res, method === "POST" ? await raw(req) : undefined, clientAddress(req, !!front));
+          return;
+        }
+        if (url.pathname === "/api/setup") {
+          if (method === "GET") {
+            json(res, 200, { needed: access.userCount() === 0, local: !front, localUrl: base });
+            return;
+          }
+          if (method === "POST") {
+            // Only the loopback origin may claim the first account, so nobody
+            // on the network can take over a fresh daemon.
+            if (front)
+              throw new AppError(
+                "setup_local",
+                `Create the first account from ${base} on the daemon's machine`,
+                403,
+              );
+            const input = setupInput.parse(await body(req));
+            const run = settingUp.then(async () => {
+              if (access.userCount() > 0)
+                throw new AppError("conflict", "Setup is already done", 409);
+              await auth.api.createUser({ body: { ...input, role: "admin" } });
+            });
+            settingUp = run.catch(() => {});
+            await run;
+            json(res, 201, {});
+            return;
+          }
+        }
+        const headers = requestHeaders(req, clientAddress(req, !!front));
+        // A session past its update age is extended; pass the renewed cookie on.
+        const { headers: renewed, response: session } = await auth.api.getSession({
+          headers,
+          returnHeaders: true,
+        });
+        const cookies = renewed.getSetCookie();
+        if (cookies.length) res.setHeader("set-cookie", cookies);
+        if (!session)
+          throw new AppError("unauthenticated", "Sign in to continue", 401);
+        const me = access.user(session.user.id);
+        const reach = access.reach(me);
+        const admin = me.role === "admin" && !me.banned;
+        /** Management of MCPs, toolkits, users and updates is for admins. */
+        const requireAdmin = () => {
+          if (!admin)
+            throw new AppError("forbidden", "Only admins can do this", 403);
+        };
+        const visibleProvider = (id: string) =>
+          reach.provider(id) || storage.allProfiles(id).some((p) => reach.profile(p));
+        if (url.pathname === "/api/me" && method === "GET") {
+          json(res, 200, { user: access.userView(me) });
+          return;
+        }
         if (parts[1] === "update") {
+          requireAdmin();
           if (!updater)
             throw new AppError("not_found", "Updates are not enabled", 404);
           if (url.pathname === "/api/update" && method === "GET") {
@@ -339,15 +473,29 @@ export async function createProxyServer(options: ServerOptions = {}) {
             json(res, 200, {
               providers: storage
                 .allProviders()
-                .map((p) => storage.providerView(p, base)),
+                .filter((p) => visibleProvider(p.id))
+                .map((p) => storage.providerView(p, origin))
+                // A member learns nothing about root members outside their grants.
+                .map((p) =>
+                  p.root && !admin
+                    ? {
+                        ...p,
+                        root: {
+                          ...p.root,
+                          members: p.root.members.filter((m) => reach.profile({ id: m.profileId, providerId: p.id })),
+                        },
+                      }
+                    : p,
+                ),
             });
             return;
           }
           if (method === "POST") {
+            requireAdmin();
             json(res, 201, {
               provider: storage.providerView(
                 storage.createProvider(providerInput.parse(await body(req))),
-                base,
+                origin,
               ),
             });
             return;
@@ -356,6 +504,18 @@ export async function createProxyServer(options: ServerOptions = {}) {
         if (parts[1] === "providers" && parts[2]) {
           const id = parts[2];
           const provider = storage.provider(id);
+          if (!visibleProvider(id))
+            throw new AppError("not_found", "Provider not found", 404);
+          if (parts[3] === "profiles" && parts.length === 4 && method === "GET") {
+            json(res, 200, {
+              profiles: storage
+                .allProfiles(id)
+                .filter((p) => reach.profile(p))
+                .map((p) => storage.view(p, origin)),
+            });
+            return;
+          }
+          requireAdmin();
           if (
             parts.length === 4 &&
             parts[3] === "discover-auth" &&
@@ -387,7 +547,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
             if (parts.length === 4 && method === "POST") {
               const result = storage.createRoot(id);
               json(res, 201, {
-                root: storage.providerView(provider, base).root,
+                root: storage.providerView(provider, origin).root,
                 accessToken: result.accessToken,
               });
               return;
@@ -406,39 +566,38 @@ export async function createProxyServer(options: ServerOptions = {}) {
               }
               if (method === "POST") {
                 const accessToken = storage.rotateRootToken(id);
-                await toolkits.closeGroup(id, "token-rotated");
+                await toolkits.closePrincipal("endpoint", "token-rotated", id);
                 json(res, 200, { accessToken });
                 return;
               }
             }
           }
-          if (parts[3] === "profiles" && parts.length === 4) {
-            if (method === "GET") {
-              json(res, 200, {
-                profiles: storage
-                  .allProfiles(id)
-                  .map((p) => storage.view(p, base)),
-              });
-              return;
-            }
-            if (method === "POST") {
-              const result = storage.createProfile(
-                id,
-                profileInput.parse(await body(req)),
-              );
-              // A new profile changes the root's tools and prefixes.
-              await toolkits.closeGroup(id, "members-changed");
-              json(res, 201, {
-                profile: storage.view(result.profile, base),
-                accessToken: result.accessToken,
-              });
-              return;
-            }
+          if (parts[3] === "profiles" && parts.length === 4 && method === "POST") {
+            const result = storage.createProfile(
+              id,
+              profileInput.parse(await body(req)),
+            );
+            // A new profile changes the root's tools and prefixes.
+            await toolkits.closeGroup(id, "members-changed");
+            json(res, 201, {
+              profile: storage.view(result.profile, origin),
+              accessToken: result.accessToken,
+            });
+            return;
           }
         }
         if (parts[1] === "profiles" && parts[2]) {
           const id = parts[2];
           const p = storage.profile(id);
+          if (!reach.profile(p))
+            throw new AppError("not_found", "Profile not found", 404);
+          if (parts.length === 4 && parts[3] === "tools" && method === "GET") {
+            // Connects upstream with stored credentials, so it needs the CSRF marker.
+            requireMarker();
+            json(res, 200, { tools: await sessions.tools(p) });
+            return;
+          }
+          requireAdmin();
           if (parts.length === 3 && method === "DELETE") {
             storage.deleteProfile(id);
             await closeProfile(id, "profile-deleted");
@@ -448,7 +607,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
           if (parts.length === 3 && method === "PATCH") {
             const patch = profilePatch.parse(await body(req));
             if (!patch.name && !patch.auth) {
-              json(res, 200, { profile: storage.view(p, base) });
+              json(res, 200, { profile: storage.view(p, origin) });
               return;
             }
             if (patch.auth) {
@@ -466,7 +625,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
                 : {}),
             });
             if (patch.auth) await closeProfile(id, "credentials-changed");
-            json(res, 200, { profile: storage.view(updated, base) });
+            json(res, 200, { profile: storage.view(updated, origin) });
             return;
           }
           if (parts.length === 4 && parts[3] === "token") {
@@ -477,21 +636,10 @@ export async function createProxyServer(options: ServerOptions = {}) {
             }
             if (method === "POST") {
               const accessToken = storage.rotateToken(id);
-              await sessions.closeProfile(id, "token-rotated");
+              await sessions.closePrincipal("endpoint", "token-rotated", id);
               json(res, 200, { accessToken });
               return;
             }
-          }
-          if (parts.length === 4 && parts[3] === "tools" && method === "GET") {
-            // Connects upstream with stored credentials, so it needs the CSRF marker.
-            if (req.headers["x-mcproxy-request"] !== "1")
-              throw new AppError(
-                "request_header",
-                "X-Mcproxy-Request: 1 is required",
-                403,
-              );
-            json(res, 200, { tools: await sessions.tools(p) });
-            return;
           }
           if (parts.length === 4 && parts[3] === "test" && method === "POST") {
             json(res, 200, await sessions.test(p));
@@ -503,7 +651,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
             parts[4] === "start" &&
             method === "POST"
           ) {
-            const authorization = await oauth.start(id);
+            const authorization = await oauth.start(id, origin);
             json(res, 200, authorization);
             return;
           }
@@ -523,31 +671,41 @@ export async function createProxyServer(options: ServerOptions = {}) {
                 "This URL does not match the pending authorization",
               );
             await completeAuthorization(params);
-            json(res, 200, { profile: storage.view(storage.profile(id), base) });
+            json(res, 200, { profile: storage.view(storage.profile(id), origin) });
             return;
           }
         }
         if (url.pathname === "/api/toolkits") {
           if (method === "GET") {
+            // Members see a toolkit when they reach one of its members, and only those members.
             json(res, 200, {
               toolkits: storage
                 .allToolkits()
-                .map((t) => storage.toolkitView(t, base)),
+                .map((t) => storage.toolkitView(t, origin))
+                .map((t) => ({
+                  ...t,
+                  members: t.members.filter((m) =>
+                    reach.profile({ id: m.profileId, providerId: m.providerId }),
+                  ),
+                }))
+                .filter((t) => admin || t.members.length > 0),
             });
             return;
           }
           if (method === "POST") {
+            requireAdmin();
             const result = storage.createToolkit(
               toolkitInput.parse(await body(req)),
             );
             json(res, 201, {
-              toolkit: storage.toolkitView(result.toolkit, base),
+              toolkit: storage.toolkitView(result.toolkit, origin),
               accessToken: result.accessToken,
             });
             return;
           }
         }
         if (parts[1] === "toolkits" && parts[2]) {
+          requireAdmin();
           const id = parts[2];
           const t = storage.toolkit(id);
           if (parts.length === 3 && method === "DELETE") {
@@ -562,7 +720,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
             // New members mean new prefixes, so open sessions restart.
             if (patch.profileIds)
               await toolkits.closeGroup(id, "members-changed");
-            json(res, 200, { toolkit: storage.toolkitView(updated, base) });
+            json(res, 200, { toolkit: storage.toolkitView(updated, origin) });
             return;
           }
           if (parts.length === 4 && parts[3] === "token") {
@@ -573,13 +731,142 @@ export async function createProxyServer(options: ServerOptions = {}) {
             }
             if (method === "POST") {
               const accessToken = storage.rotateToolkitToken(id);
-              await toolkits.closeGroup(id, "token-rotated");
+              await toolkits.closePrincipal("endpoint", "token-rotated", id);
               json(res, 200, { accessToken });
               return;
             }
           }
           if (parts.length === 4 && parts[3] === "test" && method === "POST") {
             json(res, 200, await toolkits.test(storage.toolkitGroup(t)));
+            return;
+          }
+        }
+        if (url.pathname === "/api/devices") {
+          if (method === "GET") {
+            json(res, 200, {
+              devices: access.devices(me.id).map((d) => access.deviceView(d)),
+            });
+            return;
+          }
+          if (method === "POST") {
+            const result = access.createDevice(me.id, deviceInput.parse(await body(req)));
+            json(res, 201, {
+              device: access.deviceView(result.device),
+              accessToken: result.accessToken,
+            });
+            return;
+          }
+        }
+        if (parts[1] === "devices" && parts[2]) {
+          const id = parts[2];
+          const d = access.device(id);
+          // Admins may change or remove anyone's device; only its owner sees or rotates the token.
+          const own = d.userId === me.id;
+          if (!own && !admin)
+            throw new AppError("not_found", "Device not found", 404);
+          if (parts.length === 3 && method === "PATCH") {
+            const patch = devicePatch.parse(await body(req));
+            const updated = access.updateDevice(id, patch);
+            if (patch.access) await closeDevices([id], "access-changed");
+            json(res, 200, { device: access.deviceView(updated) });
+            return;
+          }
+          if (parts.length === 3 && method === "DELETE") {
+            access.deleteDevice(id);
+            await closeDevices([id], "device-deleted");
+            json(res, 204);
+            return;
+          }
+          if (parts.length === 4 && parts[3] === "token") {
+            if (method === "GET") {
+              requireMarker();
+              if (!own) throw new AppError("forbidden", "Only the device's owner can view its token", 403);
+              json(res, 200, { accessToken: access.revealDeviceToken(id) });
+              return;
+            }
+            if (method === "POST") {
+              // Rotation hands out the new token, so it is the owner's; admins revoke by deleting.
+              if (!own) throw new AppError("forbidden", "Only the device's owner can rotate its token", 403);
+              const accessToken = access.rotateDeviceToken(id);
+              await closeDevices([id], "token-rotated");
+              json(res, 200, { accessToken });
+              return;
+            }
+          }
+        }
+        if (url.pathname === "/api/users") {
+          requireAdmin();
+          if (method === "GET") {
+            json(res, 200, { users: access.allUsers().map((u) => access.userView(u)) });
+            return;
+          }
+          if (method === "POST") {
+            const input = userInput.parse(await body(req));
+            // Checked first, so a bad grant never leaves an account behind.
+            if (input.role === "member") access.validate(input.targets);
+            const { user } = await auth.api.createUser({
+              headers,
+              body: { name: input.name, email: input.email, password: input.password, role: input.role },
+            });
+            if (input.role === "member") {
+              try {
+                access.setUserTargets(user.id, input.targets);
+              } catch (error) {
+                // A target deleted meanwhile: undo the account so the same email can be retried.
+                await auth.api.removeUser({ headers, body: { userId: user.id } });
+                throw error;
+              }
+            }
+            json(res, 201, { user: access.userView(access.user(user.id)) });
+            return;
+          }
+        }
+        if (parts[1] === "users" && parts[2] && parts.length === 3) {
+          requireAdmin();
+          const id = parts[2];
+          access.user(id);
+          if (method === "PATCH") {
+            const patch = userPatch.parse(await body(req));
+            await adminChanges(async () => {
+              // Read inside the lock, so two demotions cannot both see another admin.
+              const user = access.user(id);
+              if (patch.role && patch.role !== "admin" && user.role === "admin" && access.adminsBesides(id) === 0)
+                throw new AppError("last_admin", "Keep at least one admin", 409);
+              const key = (targets: { providerId: string; profileId?: string }[]) =>
+                targets.map((t) => `${t.providerId}/${t.profileId ?? ""}`).sort().join(",");
+              // Only a real change of reach reconnects devices; a password reset does not.
+              const reconnect =
+                (patch.role !== undefined && patch.role !== user.role) ||
+                (patch.targets !== undefined && key(patch.targets) !== key(access.userTargets(id)));
+              try {
+                if (patch.targets) access.setUserTargets(id, patch.targets);
+                if (patch.role && patch.role !== user.role)
+                  await auth.api.setRole({ headers, body: { userId: id, role: patch.role } });
+                if (patch.password) {
+                  await auth.api.setUserPassword({ headers, body: { userId: id, newPassword: patch.password } });
+                  // A reset takes the account back: browsers signed in with the old password are signed out.
+                  if (id !== me.id) await auth.api.revokeUserSessions({ headers, body: { userId: id } });
+                }
+              } finally {
+                // Devices read now, after the change, include any made meanwhile; closed even if a later step failed.
+                if (reconnect) await closeDevices(access.devices(id).map((d) => d.id), "access-changed");
+              }
+            });
+            json(res, 200, { user: access.userView(access.user(id)) });
+            return;
+          }
+          if (method === "DELETE") {
+            if (id === me.id)
+              throw new AppError("forbidden", "You cannot remove your own account", 403);
+            await adminChanges(async () => {
+              const user = access.user(id);
+              if (user.role === "admin" && access.adminsBesides(id) === 0)
+                throw new AppError("last_admin", "Keep at least one admin", 409);
+              const deviceIds = access.devices(id).map((d) => d.id);
+              await auth.api.removeUser({ headers, body: { userId: id } });
+              await closeDevices(deviceIds, "device-deleted");
+            });
+            json(res, 204);
             return;
           }
         }
@@ -629,10 +916,11 @@ export async function createProxyServer(options: ServerOptions = {}) {
       });
       res.end(method === "HEAD" ? undefined : data);
     }
-    /** Binds a listener to loopback for the scope's lifetime; returns its port. */
+    /** Binds a listener for the scope's lifetime; returns its port. */
     const listen = async (
       s: typeof server,
       port: number,
+      host: string,
       beforeClose?: () => Promise<void>,
     ) => {
       s.requestTimeout = 30_000;
@@ -641,7 +929,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
         () =>
           new Promise<typeof s>((resolve, reject) => {
             s.once("error", reject);
-            s.listen(port, "127.0.0.1", () => {
+            s.listen(port, host, () => {
               s.off("error", reject);
               resolve(s);
             });
@@ -659,20 +947,20 @@ export async function createProxyServer(options: ServerOptions = {}) {
         throw new Error("Missing listening address");
       return address.port;
     };
-    const port = await listen(server, options.port ?? defaultPort, async () => {
+    const port = await listen(server, options.port ?? defaultPort, "127.0.0.1", async () => {
       await toolkits.dispose();
       await proxy.dispose();
     });
     base = `http://127.0.0.1:${port}`;
-    const tailnet = options.tailnet;
-    const tailnetPort = tailnet
-      ? await listen(createServer(listener(tailnet)), tailnet.port)
+    const remote = options.remote;
+    const remotePort = remote
+      ? await listen(createServer(listener(remote)), remote.port, remote.bind)
       : undefined;
     void updater?.check();
     return {
       url: base,
       port,
-      tailnetPort,
+      remotePort,
       close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
       sessionCount: () => proxy.sessions.size + toolkits.sessions.size,
     };

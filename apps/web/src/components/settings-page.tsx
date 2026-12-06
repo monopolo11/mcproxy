@@ -7,7 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { errorMessage, UPDATE_CHANNELS, type UpdateChannel, type UpdateStatus } from "@/lib/api"
 import { CLIENT_IDS, CLIENT_LABELS, clientServerName } from "@/lib/clients"
 import { updatePrefs, usePrefs } from "@/lib/prefs"
-import { healthQuery, updateQuery, useApplyUpdate, useCheckUpdate, useSetUpdateChannel } from "@/lib/queries"
+import { healthQuery, updateQuery, useApplyUpdate, useCheckUpdate, useIsAdmin, useSetUpdateChannel } from "@/lib/queries"
 import { ClientLogo } from "./client-logos"
 import { CopyButton } from "./copy-button"
 import { ErrorText } from "./field"
@@ -17,7 +17,8 @@ import { StatusDot } from "./status"
 /** What the daemon reports about itself, and its updates. */
 export function DaemonSettings() {
   const health = useQuery(healthQuery)
-  const update = useQuery(updateQuery)
+  // Updates are an admin task; members see the version from health.
+  const update = useQuery({ ...updateQuery, enabled: useIsAdmin() })
   const origin = window.location.origin
 
   return (

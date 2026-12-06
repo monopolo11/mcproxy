@@ -2,7 +2,7 @@
 
 Local MCP authentication proxy. Each provider/profile exposes an independent HTTP endpoint, with its own downstream bearer token and upstream credentials. MCP names, capabilities, tools, resources, prompts, errors and bidirectional messages pass through without aggregation. Toolkits and provider roots are the exceptions: each groups several profiles behind a single endpoint and token and exposes their tools under a per-profile prefix.
 
-Requires Node 22 and pnpm 11. The daemon binds only `127.0.0.1`, default port `7433`.
+Requires Node 22 and pnpm 11. The daemon binds `127.0.0.1`, default port `7433`, and can serve more origins (LAN, tailnet, a custom domain) on a second listener (see [Remote access](#remote-access)). The UI asks for sign-in on every origin (see [Accounts and access](#accounts-and-access)).
 
 ```sh
 pnpm install
@@ -41,22 +41,35 @@ pnpm build
 pnpm test
 ```
 
-## Tailnet access
+## Accounts and access
 
-To open the UI from other devices on a Tailscale tailnet, put `tailscale serve` in front of the daemon and name the one Tailscale user it accepts. The daemon then opens a second listener, also bound only to `127.0.0.1`, on `MCPROXY_TAILNET_PORT` (default `7434`); point serve at that one, never at the daemon's own port. With a built daemon (see above), set both in the repo root `.env`, which `pnpm start` and the login service load (a bare `node apps/server/dist/main.js` does not), then restart:
+The UI requires an account on every origin, loopback included. On first run, open `http://127.0.0.1:7433` on the daemon's machine (or through `ssh -L 7433:127.0.0.1:7433 <host>`) and create the owner account. Only the loopback origin can create it, so nobody on the network can claim a fresh daemon; other origins point there until it exists. Sign-in uses [Better Auth](https://better-auth.com) with email and password, stored in the daemon's SQLite next to everything else. There is no self sign-up; admins add users under Settings > Users.
+
+- **Admins** manage MCPs, profiles, toolkits, endpoint tokens, users and updates, and can use every MCP.
+- **Members** see and use only the MCPs and profiles an admin grants them. A grant names a whole MCP, which includes profiles added later, or single profiles. They cannot read endpoint tokens.
+
+A **device** is one MCP client's own bearer token, made by its user under Devices. It opens every profile endpoint, enabled provider root and toolkit it is allowed to, so one client entry per machine is enough. A device either follows its owner's access or is limited to chosen MCPs and profiles, and never reaches past its owner: narrowing a member's grants, changing their role or removing them narrows or revokes their devices at once and closes their sessions. On a root or toolkit, a device sees only the members it may use, under the same tool prefixes as the full endpoint. Sessions belong to the token that opened them. Endpoint tokens (profile, toolkit, root) keep working as before and stay admin-only.
+
+Sign-in is rate limited per daemon (10 attempts a minute per client address). On the remote listener, a request from a local proxy counts against the address that proxy appended to `X-Forwarded-For`, so clients behind one proxy keep separate budgets. A connecting address may bring at most 10 new forwarded clients a minute, so forged `X-Forwarded-For` values cannot mint unlimited attempts, while clients already seen keep signing in. The session cookie is scoped by port, so two daemons, or another Better Auth app, on the same host do not sign each other out.
+
+## Remote access
+
+To reach the daemon from other devices, list the origins it should answer for. They share a second listener, separate from the loopback one, so a request arriving there can never pass for the loopback origin. Set them in the repo root `.env`, which `pnpm start` and the login service load (a bare `node apps/server/dist/main.js` does not), then restart:
 
 ```sh
-MCPROXY_TAILNET_ORIGIN=https://box.example.ts.net:7433
-MCPROXY_TAILNET_USER=me@example.com
+# Comma separated: a LAN address, a tailnet name, a custom domain behind a reverse proxy.
+MCPROXY_ORIGINS=http://192.168.1.20:7434,https://box.example.ts.net,https://mcp.example.com
+# Address the second listener binds: 127.0.0.1 (default) behind a proxy, 0.0.0.0 to accept the LAN directly.
+MCPROXY_BIND=0.0.0.0
+# Its port, default 7434.
+MCPROXY_REMOTE_PORT=7434
 ```
 
-```sh
-tailscale serve --bg --https=7433 http://127.0.0.1:7434
-```
+Each request's Host picks its origin, and any browser Origin must match it. Point proxies at the second listener, never at the daemon's own port: `tailscale serve --bg --https=443 http://127.0.0.1:7434`, or a Caddy or Cloudflare Tunnel route to `127.0.0.1:7434` that keeps the Host. On plain-HTTP LAN origins passwords and tokens cross the network unencrypted; prefer a tailnet or HTTPS origin.
 
-Origin and user are required together. Every request on the tailnet listener must carry `Tailscale-User-Login` equal to `MCPROXY_TAILNET_USER`, which `tailscale serve` sets for the signed-in user of the calling device and overwrites when a client sends its own; requests from tagged devices and Funnel carry none and are refused. Its Host and any Origin must be the tailnet origin's. Serve forwards whatever Host a client sends, which is why tailnet traffic gets its own listener instead of being recognized by Host; the daemon's own port keeps refusing the tailnet host. MCP endpoints answer on the tailnet listener too, under the same check. Endpoints shown in the UI stay on `127.0.0.1`, for clients on the daemon's own machine or behind an SSH forward.
+The UI shows endpoints on the origin it was opened from, and MCP endpoints accept the same tokens on every origin. Upstream OAuth returns to the callback of the origin that started it, so authorizing from a remote browser completes on its own. Profiles with a hand-registered OAuth client keep the loopback callback their owner registered; from elsewhere, paste the failed redirect's URL into the profile's Authorization row to finish.
 
-OAuth callbacks still go to `http://127.0.0.1:<port>/oauth/callback`. From a browser that cannot reach that address, the redirect fails after consent: copy the failed page's URL from the address bar and paste it into the profile's Authorization row to finish. A browser on the daemon's machine, or one with `ssh -L 7433:127.0.0.1:7433 <host>`, completes the redirect directly.
+`MCPROXY_TAILNET_ORIGIN` and `MCPROXY_TAILNET_PORT` from earlier releases still work as one origin and the port. `MCPROXY_TAILNET_USER` is ignored now that sign-in protects every origin.
 
 ## Releases and updates
 
@@ -77,9 +90,9 @@ Recorded UI walkthroughs and disposable fixture instructions are in [docs/demos/
 
 ## API
 
-The management API follows [docs/api.md](docs/api.md). POST, PATCH and DELETE require `X-Mcproxy-Request: 1`. Browser Origin must match the daemon or the exact local Vite origin. Host must match the daemon's listening address. There is no wildcard CORS.
+The management API follows [docs/api.md](docs/api.md). Every route except health, setup and Better Auth's sign-in needs a session cookie. POST, PATCH and DELETE require `X-Mcproxy-Request: 1`. Browser Origin must match the origin its Host names: the daemon, the exact local Vite origin, or a configured remote origin. There is no wildcard CORS.
 
-Create a provider with `POST /api/providers`, then create profiles with `POST /api/providers/:id/profiles`. Profile creation returns the downstream `accessToken`, and `GET /api/profiles/:id/token` returns it again; like mutations, that read requires `X-Mcproxy-Request: 1`. Configure an MCP client with the returned `profile.endpoint` and `Authorization: Bearer <accessToken>`. Token rotation at `POST /api/profiles/:id/token` invalidates the previous token and closes existing sessions. Every MCP request, including GET and DELETE, requires authentication.
+Create a provider with `POST /api/providers`, then create profiles with `POST /api/providers/:id/profiles`. Profile creation returns the downstream `accessToken`, and `GET /api/profiles/:id/token` returns it again; like mutations, that read requires `X-Mcproxy-Request: 1`. Configure an MCP client with the returned `profile.endpoint` and `Authorization: Bearer <accessToken>`, or with a device token. Token rotation at `POST /api/profiles/:id/token` invalidates the previous token and closes existing sessions. Every MCP request, including GET and DELETE, requires authentication.
 
 Put secrets in profile authentication fields. Provider URLs, command arguments and names are configuration returned by the management API.
 

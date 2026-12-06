@@ -121,6 +121,8 @@ export interface Secret {
   oauthError?: string;
   pending?: {
     state: string;
+    /** The callback this flow registered and redirects to. */
+    redirectUri?: string;
     verifier?: string;
     expiresAt: number;
     client?: OAuthClientInformationMixed;

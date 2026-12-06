@@ -6,7 +6,7 @@ import { CLIENT_IDS } from "./clients"
 // profile lists are collapsed, and which clients show on profile pages. Nothing here is a secret.
 
 const schema = z.object({
-  collapsed: z.array(z.enum(["mcps", "toolkits", "settings"])).default([]),
+  collapsed: z.array(z.enum(["mcps", "toolkits", "devices", "settings"])).default([]),
   collapsedProviders: z.array(z.string()).default([]),
   hiddenClients: z.array(z.enum(CLIENT_IDS)).default([]),
 })

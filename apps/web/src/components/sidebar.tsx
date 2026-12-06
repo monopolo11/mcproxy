@@ -4,18 +4,21 @@ import { ChevronRightIcon, PlusIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { errorMessage, type Profile, type Provider, type Toolkit } from "@/lib/api"
+import { errorMessage, type Device, type Profile, type Provider, type Toolkit } from "@/lib/api"
 import { type NavSectionId, updatePrefs, usePrefs } from "@/lib/prefs"
-import { healthQuery, profilesQuery, providersQuery, toolkitsQuery } from "@/lib/queries"
+import { devicesQuery, healthQuery, meQuery, profilesQuery, providersQuery, toolkitsQuery, useIsAdmin } from "@/lib/queries"
 import { cn } from "@/lib/utils"
+import { DeviceDialog } from "./device-dialog"
 import { ProviderDialog } from "./provider-dialog"
 import { aggregateStatus, StatusDot } from "./status"
 import { ToolkitDialog } from "./toolkit-dialog"
 
-/** Collapsible MCP tree, toolkits, settings links, daemon health. */
+/** Collapsible MCP tree, toolkits, devices, settings links, daemon health. */
 export function Sidebar() {
   const providers = useQuery(providersQuery)
   const toolkits = useQuery(toolkitsQuery)
+  const devices = useQuery(devicesQuery)
+  const admin = useIsAdmin()
 
   return (
     <nav
@@ -34,11 +37,25 @@ export function Sidebar() {
           <McpTree providers={providers} />
         </NavSection>
 
-        <NavSection id="toolkits" label="Toolkits" count={toolkits.data?.length}>
-          <ToolkitList toolkits={toolkits} />
+        {admin || (toolkits.data?.length ?? 0) > 0 ? (
+          <NavSection id="toolkits" label="Toolkits" count={toolkits.data?.length}>
+            <ToolkitList toolkits={toolkits} />
+          </NavSection>
+        ) : null}
+
+        <NavSection id="devices" label="Devices" count={devices.data?.length}>
+          <DeviceList devices={devices} />
         </NavSection>
 
         <NavSection id="settings" label="Settings">
+          <Link to="/settings/account" className={navItem(1)}>
+            Account
+          </Link>
+          {admin ? (
+            <Link to="/settings/users" className={navItem(1)}>
+              Users
+            </Link>
+          ) : null}
           <Link to="/settings/daemon" className={navItem(1)}>
             Daemon
           </Link>
@@ -48,6 +65,7 @@ export function Sidebar() {
         </NavSection>
       </div>
 
+      <SignedIn />
       <DaemonStatus />
     </nav>
   )
@@ -93,6 +111,7 @@ function NavSection({
 }
 
 function McpTree({ providers }: { providers: ReturnType<typeof useQuery<Provider[]>> }) {
+  const admin = useIsAdmin()
   const list = providers.data ?? []
   const profiles = useQueries({ queries: list.map((provider) => profilesQuery(provider.id)) })
 
@@ -117,13 +136,15 @@ function McpTree({ providers }: { providers: ReturnType<typeof useQuery<Provider
         const nested = profiles[index]?.data ?? []
         return <ProviderNode key={provider.id} provider={provider} profiles={nested} />
       })}
-      <ProviderDialog
-        trigger={
-          <button type="button" className={cn(navItem(0), "w-full text-link")}>
-            <PlusIcon className="size-3.5" /> Add MCP
-          </button>
-        }
-      />
+      {admin ? (
+        <ProviderDialog
+          trigger={
+            <button type="button" className={cn(navItem(0), "w-full text-link")}>
+              <PlusIcon className="size-3.5" /> Add MCP
+            </button>
+          }
+        />
+      ) : null}
     </>
   )
 }
@@ -186,6 +207,7 @@ function ProviderNode({ provider, profiles }: { provider: Provider; profiles: Pr
 }
 
 function ToolkitList({ toolkits }: { toolkits: ReturnType<typeof useQuery<Toolkit[]>> }) {
+  const admin = useIsAdmin()
   if (toolkits.isPending) return <p className="px-3.5 py-1 text-muted-foreground">Loading</p>
   if (toolkits.isError) {
     return (
@@ -202,15 +224,64 @@ function ToolkitList({ toolkits }: { toolkits: ReturnType<typeof useQuery<Toolki
           <span className="font-mono text-[11px] text-muted-foreground">{toolkit.members.length}</span>
         </Link>
       ))}
-      <ToolkitDialog
+      {admin ? (
+        <ToolkitDialog
+          mode={{ kind: "create" }}
+          trigger={
+            <button type="button" className={cn(navItem(0), "w-full text-link")}>
+              <PlusIcon className="size-3.5" /> Add toolkit
+            </button>
+          }
+        />
+      ) : null}
+    </>
+  )
+}
+
+/** The signed-in user's devices; each opens its token and endpoints. */
+function DeviceList({ devices }: { devices: ReturnType<typeof useQuery<Device[]>> }) {
+  if (devices.isPending) return <p className="px-3.5 py-1 text-muted-foreground">Loading</p>
+  if (devices.isError) {
+    return (
+      <p role="alert" className="px-3.5 py-1 text-destructive">
+        {errorMessage(devices.error)}
+      </p>
+    )
+  }
+  return (
+    <>
+      {devices.data.map((device) => (
+        <Link key={device.id} to="/devices/$deviceId" params={{ deviceId: device.id }} className={navItem(0)}>
+          <span className="min-w-0 flex-1 truncate">{device.name}</span>
+        </Link>
+      ))}
+      <DeviceDialog
         mode={{ kind: "create" }}
         trigger={
           <button type="button" className={cn(navItem(0), "w-full text-link")}>
-            <PlusIcon className="size-3.5" /> Add toolkit
+            <PlusIcon className="size-3.5" /> Add device
           </button>
         }
       />
     </>
+  )
+}
+
+/** Who is signed in; opens the account page with sign out. */
+function SignedIn() {
+  const me = useQuery(meQuery).data
+  if (!me) return null
+  return (
+    <Link
+      to="/settings/account"
+      className="flex h-9 shrink-0 items-center gap-2 border-t px-3.5 outline-none hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+    >
+      <span aria-hidden className="grid size-5 shrink-0 place-content-center rounded-full bg-secondary text-[11px] font-semibold uppercase">
+        {me.name.slice(0, 1)}
+      </span>
+      <span className="min-w-0 flex-1 truncate">{me.name}</span>
+      <span className="text-xs text-muted-foreground">{me.role === "admin" ? "Admin" : "Member"}</span>
+    </Link>
   )
 }
 

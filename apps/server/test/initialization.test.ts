@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { createProxyServer } from "../src/server.js";
+import { ownerOf } from "./owner.js";
 
 for (const failure of [
   { status: 406, accept: "application/json", contentType: "application/json" },
@@ -15,11 +16,12 @@ for (const failure of [
   test(`rejected initialization (${failure.status}) releases its session and stdio process`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "mcproxy-initialize-"));
     const daemon = await createProxyServer({ stateDir: dir, port: 0 });
+    const cookie = await ownerOf(daemon, { cleanup: () => rm(dir, { recursive: true, force: true }) });
     const pidFile = join(dir, "child.pid");
     const create = async (path: string, value: unknown) => {
       const response = await fetch(daemon.url + path, {
         method: "POST",
-        headers: { "X-Mcproxy-Request": "1", "Content-Type": "application/json" },
+        headers: { "X-Mcproxy-Request": "1", "Content-Type": "application/json", Cookie: cookie },
         body: JSON.stringify(value),
       });
       assert.equal(response.status, 201);

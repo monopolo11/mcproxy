@@ -1,20 +1,26 @@
 import { fileURLToPath } from "node:url";
 import { trustExtraCertificates } from "./ca.js";
 import { createProxyServer } from "./server.js";
-import { portFromEnv, tailnetFromEnv } from "./platform.js";
+import { portFromEnv, remoteFromEnv } from "./platform.js";
 import { logger, reason } from "./log.js";
 import { gitSource, relaunch } from "./update.js";
 const log = logger("server");
 trustExtraCertificates();
 // The checkout this daemon runs from, as src/ under tsx or dist/ when built.
 const root = fileURLToPath(new URL("../../..", import.meta.url));
-const tailnet = tailnetFromEnv();
+const remote = remoteFromEnv();
+// Sign-in replaced the Tailscale user check; the tailnet origin still works.
+if (process.env.MCPROXY_TAILNET_USER)
+  log.warn("MCPROXY_TAILNET_USER is ignored: sign-in now protects every origin");
 const server = await createProxyServer({
   port: portFromEnv(),
-  tailnet,
+  remote,
   updates: gitSource(root, () => relaunch(() => server.close())),
 });
-log.info("listening", { url: server.url, tailnet: tailnet?.origin });
+log.info("listening", {
+  url: server.url,
+  remote: remote ? `${remote.bind}:${server.remotePort} ${remote.origins.join(",")}` : undefined,
+});
 let stopping = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.on(signal, () => {

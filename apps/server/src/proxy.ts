@@ -34,9 +34,13 @@ export type CloseReason =
   | "profile-deleted"
   | "members-changed"
   | "toolkit-deleted"
-  | "root-deleted";
+  | "root-deleted"
+  | "access-changed"
+  | "device-deleted";
 interface Session {
   profileId: string;
+  /** Whose token opened it: `endpoint` or `device:<id>`; only they may use it. */
+  principal: string;
   /** `provider/profile`, for logs. */
   label: string;
   down: DownstreamTransport;
@@ -137,6 +141,14 @@ export class ProxySessions {
         .map(([key]) => this.close(key, why)),
     );
   }
+  /** Sessions opened by one principal, optionally only on one profile. */
+  async closePrincipal(principal: string, why: CloseReason, profileId?: string) {
+    await Promise.all(
+      [...this.sessions]
+        .filter(([, s]) => s.principal === principal && (!profileId || s.profileId === profileId))
+        .map(([key]) => this.close(key, why)),
+    );
+  }
   async dispose() {
     this.stopping = true;
     clearInterval(this.timer);
@@ -146,6 +158,7 @@ export class ProxySessions {
   }
   async handle(
     profile: Profile,
+    principal: string,
     req: IncomingMessage,
     res: ServerResponse,
     body: unknown,
@@ -157,7 +170,7 @@ export class ProxySessions {
       throw new AppError("invalid_session", "Invalid session");
     let session = header ? this.sessions.get(header) : undefined;
     let initializedSessionId: string | undefined;
-    if (header && (!session || session.profileId !== profile.id))
+    if (header && (!session || session.profileId !== profile.id || session.principal !== principal))
       throw new AppError("invalid_session", "Session not found", 404);
     if (!session) {
       if (req.method !== "POST" || !isInitializeRequest(body))
@@ -196,6 +209,7 @@ export class ProxySessions {
       });
       session = {
         profileId: profile.id,
+        principal,
         label: this.store.label(profile),
         up,
         down,

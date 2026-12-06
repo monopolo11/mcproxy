@@ -66,11 +66,14 @@ export class OAuth {
     if (secret.auth.type !== "oauth")
       throw new AppError("invalid_auth", "Profile does not use OAuth");
     const settings = secret.auth;
+    // A flow returns to the origin it started from; refresh needs no redirect.
+    const redirectUrl =
+      (flowState && secret.pending?.redirectUri) || `${this.base()}/oauth/callback`;
     return {
-      redirectUrl: `${this.base()}/oauth/callback`,
+      redirectUrl,
       clientMetadata: {
         client_name: "mcproxy",
-        redirect_uris: [`${this.base()}/oauth/callback`],
+        redirect_uris: [redirectUrl],
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
         token_endpoint_auth_method: settings.clientSecret
@@ -152,7 +155,12 @@ export class OAuth {
       },
     };
   }
-  async start(id: string) {
+  /**
+   * Begins authorization from `origin`, the UI's origin, so the upstream
+   * redirects back to a callback that browser can reach. A client registered
+   * by hand keeps the loopback callback, which is what its owner registered.
+   */
+  async start(id: string, origin = this.base()) {
     return this.exclusive(id, async () => {
       const p = this.store.profile(id);
       const upstream = this.store.provider(p.providerId);
@@ -164,7 +172,12 @@ export class OAuth {
       const generation = this.store.generation(id);
       const secret = this.store.secret(id);
       delete secret.oauthError;
-      secret.pending = { state: token(), expiresAt: Date.now() + 10 * 60_000 };
+      const fixedClient = secret.auth.type === "oauth" && secret.auth.clientId;
+      secret.pending = {
+        state: token(),
+        expiresAt: Date.now() + 10 * 60_000,
+        redirectUri: `${fixedClient ? this.base() : origin}/oauth/callback`,
+      };
       this.store.saveSecret(id, secret);
       let authorizationUrl: string | undefined;
       try {

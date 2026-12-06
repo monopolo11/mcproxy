@@ -31,6 +31,8 @@
   --field: #262626;
   --border: #393939;
   --input: #525252;
+  /* Checkbox and radio outlines: 3:1 against card and popover surfaces. */
+  --control: #6f6f6f;
   --ring: #4589ff;
   --sidebar: #262626;
   --sidebar-accent: #353535;
@@ -69,6 +71,7 @@
   --color-field: var(--field);
   --color-border: var(--border);
   --color-input: var(--input);
+  --color-control: var(--control);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
   --color-sidebar-accent: var(--sidebar-accent);
