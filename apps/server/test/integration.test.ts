@@ -176,9 +176,11 @@ test("stdio preserves tools/resources/prompts, isolates profiles, rotates tokens
     await env.close();
   }
 });
-async function httpFixture(oauth = false, bidirectional = false) {
+async function httpFixture(oauth = false, bidirectional = false, clientIdDocuments = false) {
   let issued = "";
   let refreshes = 0;
+  let registrations = 0;
+  let tokenClientId: string | null = null;
   let verifier = "";
   let challenge = "";
   let receivedRoots = false;
@@ -210,10 +212,12 @@ async function httpFixture(oauth = false, bidirectional = false) {
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none"],
+        ...(clientIdDocuments ? { client_id_metadata_document_supported: true } : {}),
       });
       return;
     }
     if (url.pathname === "/register") {
+      registrations++;
       reply(201, {
         client_id: "fixture-client",
         redirect_uris: [callback],
@@ -225,6 +229,7 @@ async function httpFixture(oauth = false, bidirectional = false) {
       let raw = "";
       for await (const chunk of req) raw += chunk;
       const params = new URLSearchParams(raw);
+      tokenClientId = params.get("client_id");
       if (params.get("grant_type") === "authorization_code") {
         verifier = params.get("code_verifier") ?? "";
         if (
@@ -368,6 +373,12 @@ async function httpFixture(oauth = false, bidirectional = false) {
     },
     get refreshes() {
       return refreshes;
+    },
+    get registrations() {
+      return registrations;
+    },
+    get tokenClientId() {
+      return tokenClientId;
     },
     get receivedRoots() {
       return receivedRoots;
@@ -513,6 +524,86 @@ test("OAuth discovery, registration, state, PKCE, durable tokens and refresh", a
   } finally {
     await env.close();
     await fixture.close();
+  }
+});
+test("a client ID metadata document replaces registration where the authorization server supports it", async () => {
+  const fixture = await httpFixture(true, false, true);
+  const dir = await mkdtemp(join(tmpdir(), "mcproxy-test-"));
+  const origin = "https://mcp.example.test";
+  const clientId = origin + "/oauth/client-metadata.json";
+  const daemon = await createProxyServer({
+    stateDir: dir,
+    port: 0,
+    remote: { origins: ["http://lan.example:7434", origin], bind: "127.0.0.1", port: 0, clientIdOrigin: origin },
+  });
+  const cleanup = async () => {
+    await fixture.close();
+    await rm(dir, { recursive: true, force: true });
+  };
+  const cookie = await ownerOf(daemon, { cleanup });
+  const api = async (path: string, method = "GET", value?: unknown) => {
+    const response = await fetch(daemon.url + path, {
+      method,
+      headers: { "X-Mcproxy-Request": "1", "Content-Type": "application/json", Cookie: cookie },
+      ...(value ? { body: JSON.stringify(value) } : {}),
+    });
+    return response.json();
+  };
+  /** GETs `path` on the remote listener as `host`, as an authorization server would reach it. */
+  const remote = (path: string, host: string) =>
+    new Promise<{ status: number; type?: string; text: string }>((done, fail) => {
+      request(`http://127.0.0.1:${daemon.remotePort}${path}`, { headers: { Host: host } }, (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => done({ status: res.statusCode ?? 0, type: res.headers["content-type"], text }));
+      })
+        .on("error", fail)
+        .end();
+    });
+  try {
+    const served = await remote("/oauth/client-metadata.json", "mcp.example.test");
+    assert.equal(served.status, 200);
+    assert.equal(served.type, "application/json");
+    assert.deepEqual(JSON.parse(served.text), {
+      client_id: clientId,
+      client_name: "mcproxy",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      redirect_uris: [daemon.url, "http://lan.example:7434", origin].map((o) => o + "/oauth/callback"),
+      token_endpoint_auth_method: "none",
+    });
+    assert.ok(
+      !(await remote("/oauth/client-metadata.json", "lan.example:7434")).text.includes(clientId),
+      "only the client ID origin serves it",
+    );
+
+    const { provider } = await api("/api/providers", "POST", {
+      name: "OAuth",
+      slug: "oauth",
+      transport: { type: "http", url: fixture.base + "/mcp" },
+    });
+    const a = await api(`/api/providers/${provider.id}/profiles`, "POST", {
+      name: "A",
+      slug: "a",
+      auth: { type: "oauth" },
+    });
+    const started = await api(`/api/profiles/${a.profile.id}/oauth/start`, "POST");
+    const authorize = new URL(started.authorizationUrl);
+    assert.equal(authorize.searchParams.get("client_id"), clientId);
+    assert.equal(fixture.registrations, 0, "no dynamic registration");
+    fixture.challenge = authorize.searchParams.get("code_challenge")!;
+    const connected = await fetch(
+      `${daemon.url}/oauth/callback?state=${authorize.searchParams.get("state")}&code=fake`,
+    );
+    assert.equal(connected.status, 200);
+    assert.equal(fixture.tokenClientId, clientId);
+    const c = await connect(a.profile.endpoint, a.accessToken);
+    assert.ok(fixture.refreshes > 0, "refresh keeps the URL client ID");
+    assert.equal(fixture.tokenClientId, clientId);
+    await c.close();
+  } finally {
+    await daemon.close();
+    await cleanup();
   }
 });
 test("management rejects foreign origins, hosts, missing headers, incompatible auth and duplicate slugs", async () => {
