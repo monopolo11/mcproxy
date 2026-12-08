@@ -15,11 +15,37 @@ const auth: typeof sdkAuth = (provider, options) =>
     fetchFn: (url, init) =>
       fetch(url, { ...init, signal: AbortSignal.timeout(15_000) }),
   });
+/** Where an origin set as MCPROXY_CLIENT_ID_ORIGIN publishes the document below. */
+export const clientMetadataPath = "/oauth/client-metadata.json";
+/** Registration fields shared by dynamic registration and the metadata document. */
+const clientFields = {
+  client_name: "mcproxy",
+  grant_types: ["authorization_code", "refresh_token"],
+  response_types: ["code"],
+};
+/**
+ * mcproxy's OAuth client ID metadata document
+ * (draft-ietf-oauth-client-id-metadata-document): `clientId` is the URL it is
+ * served from. It lists the callback of every origin, since a flow returns to
+ * the origin it started from. A public client: no secret, no client auth.
+ */
+export const clientMetadataDocument = (clientId: string, origins: string[]) => ({
+  client_id: clientId,
+  ...clientFields,
+  redirect_uris: origins.map((origin) => `${origin}/oauth/callback`),
+  token_endpoint_auth_method: "none",
+});
 export class OAuth {
   private readonly locks = new Map<string, Promise<unknown>>();
+  /**
+   * `clientId` is the metadata document's URL. When set, an authorization
+   * server that advertises `client_id_metadata_document_supported` gets it as
+   * the client ID instead of a dynamic registration.
+   */
   constructor(
     private readonly store: Store,
     private readonly base: () => string,
+    private readonly clientId?: string,
   ) {}
   async exclusive<T>(id: string, run: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(id) ?? Promise.resolve();
@@ -71,11 +97,11 @@ export class OAuth {
       (flowState && secret.pending?.redirectUri) || `${this.base()}/oauth/callback`;
     return {
       redirectUrl,
+      // A client registered by hand always wins, so the URL only replaces registration.
+      ...(this.clientId && !settings.clientId ? { clientMetadataUrl: this.clientId } : {}),
       clientMetadata: {
-        client_name: "mcproxy",
+        ...clientFields,
         redirect_uris: [redirectUrl],
-        grant_types: ["authorization_code", "refresh_token"],
-        response_types: ["code"],
         token_endpoint_auth_method: settings.clientSecret
           ? "client_secret_post"
           : "none",

@@ -285,3 +285,14 @@ test("remote origins come from MCPROXY_ORIGINS and the older tailnet settings", 
   assert.throws(() => remoteFromEnv({ MCPROXY_ORIGINS: "https://a.example,https://a.example" }));
   assert.throws(() => remoteFromEnv({ MCPROXY_ORIGINS: "https://a.example", MCPROXY_REMOTE_PORT: "70000" }));
 });
+
+test("the client ID origin must be one of the remote https origins", () => {
+  const origins = "http://192.168.1.20:7434,https://mcp.example.com";
+  assert.equal(
+    remoteFromEnv({ MCPROXY_ORIGINS: origins, MCPROXY_CLIENT_ID_ORIGIN: "https://mcp.example.com/" })?.clientIdOrigin,
+    "https://mcp.example.com",
+  );
+  assert.throws(() => remoteFromEnv({ MCPROXY_ORIGINS: origins, MCPROXY_CLIENT_ID_ORIGIN: "http://192.168.1.20:7434" }));
+  assert.throws(() => remoteFromEnv({ MCPROXY_ORIGINS: origins, MCPROXY_CLIENT_ID_ORIGIN: "https://other.example.com" }));
+  assert.throws(() => remoteFromEnv({ MCPROXY_CLIENT_ID_ORIGIN: "https://mcp.example.com" }));
+});

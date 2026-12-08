@@ -35,7 +35,7 @@ import {
   type Platform,
   type Remote,
 } from "./platform.js";
-import { OAuth } from "./oauth.js";
+import { OAuth, clientMetadataDocument, clientMetadataPath } from "./oauth.js";
 import { discoverAuth } from "./discover.js";
 import { callbackCsp, callbackPage, type CallbackOutcome } from "./callback-page.js";
 import { ProxySessions, ProxyService, type CloseReason } from "./proxy.js";
@@ -126,7 +126,9 @@ export async function createProxyServer(options: ServerOptions = {}) {
       adminQueue = run.catch(() => {});
       return run;
     };
-    const oauth = new OAuth(store, () => base);
+    const clientIdOrigin = options.remote?.clientIdOrigin;
+    const clientId = clientIdOrigin && clientIdOrigin + clientMetadataPath;
+    const oauth = new OAuth(store, () => base, clientId);
     const proxy = await acquire(
       async () => new ProxySessions(store, oauth),
       (p) => p.dispose(),
@@ -338,6 +340,16 @@ export async function createProxyServer(options: ServerOptions = {}) {
           (r) => full.members().some((m) => r.profile(m.profile)),
         );
         await toolkits.handle(narrow(full, reach), principal, req, res, payload);
+        return;
+      }
+      // Public, so authorization servers can fetch it; only its own origin serves it.
+      if (clientId && origin === clientIdOrigin && url.pathname === clientMetadataPath && method === "GET") {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "cache-control": "public, max-age=300",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(JSON.stringify(clientMetadataDocument(clientId, [base, ...(front?.origins ?? [])])));
         return;
       }
       if (url.pathname === "/oauth/callback" && method === "GET") {

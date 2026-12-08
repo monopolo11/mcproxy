@@ -69,6 +69,16 @@ Each request's Host picks its origin, and any browser Origin must match it. Poin
 
 The UI shows endpoints on the origin it was opened from, and MCP endpoints accept the same tokens on every origin. Upstream OAuth returns to the callback of the origin that started it, so authorizing from a remote browser completes on its own. Profiles with a hand-registered OAuth client keep the loopback callback their owner registered; from elsewhere, paste the failed redirect's URL into the profile's Authorization row to finish.
 
+### Client ID metadata document
+
+Instead of registering a new OAuth client with every upstream, mcproxy can identify itself by a URL ([draft-ietf-oauth-client-id-metadata-document](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document)). Name one of the https origins as the client ID origin:
+
+```sh
+MCPROXY_CLIENT_ID_ORIGIN=https://mcp.example.com
+```
+
+The daemon then serves its client metadata at `https://mcp.example.com/oauth/client-metadata.json`, unauthenticated, listing the callback of every origin. Authorization servers that advertise `client_id_metadata_document_supported` receive that URL as the `client_id` and fetch it, so the origin must be reachable from the public internet (a custom domain or Tailscale Funnel, not a tailnet-only `tailscale serve`). Authorization servers without support keep using dynamic registration, and a hand-registered client ID always wins. Profiles connected before keep their registered client until they reconnect.
+
 `MCPROXY_TAILNET_ORIGIN` and `MCPROXY_TAILNET_PORT` from earlier releases still work as one origin and the port. `MCPROXY_TAILNET_USER` is ignored now that sign-in protects every origin.
 
 ## Releases and updates
@@ -98,7 +108,7 @@ Put secrets in profile authentication fields. Provider URLs, command arguments a
 
 HTTP upstream profiles support no auth, bearer auth, validated custom headers and OAuth. A new HTTP profile preselects the auth type the daemon detects by probing the upstream without credentials (`POST /api/providers/:id/discover-auth`); custom headers are never inferred. Stdio profiles support no auth or an environment map. Stdio commands use an argument array without a shell and the SDK's limited default environment, with explicit PATH, HOME, and profile environment values. Child stderr is discarded to prevent credential leakage.
 
-`POST /api/profiles/:id/oauth/start` returns an authorization URL for the UI to open. The daemon handles protected-resource and authorization-server discovery, dynamic registration or configured client credentials, PKCE, callback state validation and encrypted token persistence. Refresh is serialized per profile, runs before expired-token requests and retries once after a 401. The callback is `/oauth/callback`; when the browser cannot reach it, `POST /api/profiles/:id/oauth/callback` finishes the flow from a pasted callback URL. Pending flows expire after ten minutes and callbacks cannot be replayed.
+`POST /api/profiles/:id/oauth/start` returns an authorization URL for the UI to open. The daemon handles protected-resource and authorization-server discovery, configured client credentials, a client ID metadata document or dynamic registration, PKCE, callback state validation and encrypted token persistence. Refresh is serialized per profile, runs before expired-token requests and retries once after a 401. The callback is `/oauth/callback`; when the browser cannot reach it, `POST /api/profiles/:id/oauth/callback` finishes the flow from a pasted callback URL. Pending flows expire after ten minutes and callbacks cannot be replayed.
 
 Discovery honors upstream `WWW-Authenticate` metadata URLs as well as well-known locations. Reconnect stages new authorization separately, keeping working credentials and sessions until the exchange succeeds. A denied, failed, or abandoned reconnect leaves the current connection intact. Successful replacement closes existing sessions so clients reinitialize with the new credentials. Refresh uses the saved issuer discovery; reconnect explicitly if the upstream changes authorization servers.
 

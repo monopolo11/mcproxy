@@ -53,20 +53,31 @@ export interface Remote {
   /** Address the listener binds: `127.0.0.1` behind a proxy, `0.0.0.0` for the LAN. */
   bind: string;
   port: number;
+  /**
+   * An https origin from `origins` that publishes mcproxy's OAuth client ID
+   * metadata document. Upstream authorization servers must be able to fetch it.
+   */
+  clientIdOrigin?: string;
 }
 /**
  * The remote listener from MCPROXY_ORIGINS (comma separated), MCPROXY_BIND and
  * MCPROXY_REMOTE_PORT, or undefined when no origin is set. The older
  * MCPROXY_TAILNET_ORIGIN and MCPROXY_TAILNET_PORT still count as one origin
- * and the port. Throws on an origin that is not a bare http(s) origin, a
- * repeated host, or an invalid port.
+ * and the port. MCPROXY_CLIENT_ID_ORIGIN names the origin that publishes the
+ * client ID metadata document. Throws on an origin that is not a bare http(s)
+ * origin, a repeated host, an invalid port, or a client ID origin that is not
+ * one of the listed https origins.
  */
 export function remoteFromEnv(env: Record<string, string | undefined> = process.env): Remote | undefined {
   const listed = [env.MCPROXY_ORIGINS, env.MCPROXY_TAILNET_ORIGIN]
     .flatMap((value) => value?.split(",") ?? [])
     .map((value) => value.trim())
     .filter(Boolean);
-  if (!listed.length) return undefined;
+  if (!listed.length) {
+    if (env.MCPROXY_CLIENT_ID_ORIGIN?.trim())
+      throw new Error("MCPROXY_CLIENT_ID_ORIGIN must be one of the https origins in MCPROXY_ORIGINS");
+    return undefined;
+  }
   const origins = listed.map((value) => {
     const url = URL.canParse(value) ? new URL(value) : undefined;
     if (
@@ -82,8 +93,14 @@ export function remoteFromEnv(env: Record<string, string | undefined> = process.
   const hosts = origins.map((origin) => new URL(origin).host);
   if (new Set(hosts).size !== hosts.length)
     throw new Error("MCPROXY_ORIGINS lists the same host twice");
+  const clientIdOrigin = env.MCPROXY_CLIENT_ID_ORIGIN?.trim().replace(/\/$/, "") || undefined;
+  if (clientIdOrigin && (!origins.includes(clientIdOrigin) || !clientIdOrigin.startsWith("https://")))
+    throw new Error(
+      `MCPROXY_CLIENT_ID_ORIGIN must be one of the https origins in MCPROXY_ORIGINS (got ${clientIdOrigin})`,
+    );
   return {
     origins,
+    ...(clientIdOrigin ? { clientIdOrigin } : {}),
     bind: env.MCPROXY_BIND || "127.0.0.1",
     port: parsePort(
       env.MCPROXY_REMOTE_PORT || env.MCPROXY_TAILNET_PORT,
