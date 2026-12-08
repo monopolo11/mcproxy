@@ -52,6 +52,12 @@ A **device** is one MCP client's own bearer token, made by its user under Device
 
 Sign-in is rate limited per daemon (10 attempts a minute per client address). On the remote listener, a request from a local proxy counts against the address that proxy appended to `X-Forwarded-For`, so clients behind one proxy keep separate budgets. A connecting address may bring at most 10 new forwarded clients a minute, so forged `X-Forwarded-For` values cannot mint unlimited attempts, while clients already seen keep signing in. The session cookie is scoped by port, so two daemons, or another Better Auth app, on the same host do not sign each other out.
 
+### Signing in MCP clients with OAuth
+
+MCP clients that speak OAuth can skip the token copy. Add an endpoint without a token, such as `http://127.0.0.1:7433/mcps/linear`; its 401 points the client at the daemon, which is an OAuth authorization server on every origin (`/.well-known/oauth-authorization-server`, with `/.well-known/oauth-protected-resource/<endpoint>` for each endpoint). The client opens `/oauth/authorize` in a browser, you sign in and choose Allow, and the client gets a device named after it that follows your access. Narrow, rename or remove it under Devices like any other.
+
+Clients identify by a [client ID metadata document](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-client-id-metadata-document): an https URL the daemon fetches while you sign in. The consent screen names that URL's host, since the client name inside it is the client's own claim. Its redirect URIs must list where the client asked to return; a loopback redirect matches on any port. There is no dynamic registration, so clients that only register dynamically keep using a pasted device token. Codes last five minutes, work once and need PKCE (S256). Tokens are device tokens and do not expire, so there is no refresh grant. The token endpoint refuses browser requests from other origins, so browser-based clients are not supported.
+
 ## Remote access
 
 To reach the daemon from other devices, list the origins it should answer for. They share a second listener, separate from the loopback one, so a request arriving there can never pass for the loopback origin. Set them in the repo root `.env`, which `pnpm start` and the login service load (a bare `node apps/server/dist/main.js` does not), then restart:
@@ -102,7 +108,7 @@ Recorded UI walkthroughs and disposable fixture instructions are in [docs/demos/
 
 The management API follows [docs/api.md](docs/api.md). Every route except health, setup and Better Auth's sign-in needs a session cookie. POST, PATCH and DELETE require `X-Mcproxy-Request: 1`. Browser Origin must match the origin its Host names: the daemon, the exact local Vite origin, or a configured remote origin. There is no wildcard CORS.
 
-Create a provider with `POST /api/providers`, then create profiles with `POST /api/providers/:id/profiles`. Profile creation returns the downstream `accessToken`, and `GET /api/profiles/:id/token` returns it again; like mutations, that read requires `X-Mcproxy-Request: 1`. Configure an MCP client with the returned `profile.endpoint` and `Authorization: Bearer <accessToken>`, or with a device token. Token rotation at `POST /api/profiles/:id/token` invalidates the previous token and closes existing sessions. Every MCP request, including GET and DELETE, requires authentication.
+Create a provider with `POST /api/providers`, then create profiles with `POST /api/providers/:id/profiles`. Profile creation returns the downstream `accessToken`, and `GET /api/profiles/:id/token` returns it again; like mutations, that read requires `X-Mcproxy-Request: 1`. Configure an MCP client with the returned `profile.endpoint` and `Authorization: Bearer <accessToken>`, or with a device token. Token rotation at `POST /api/profiles/:id/token` invalidates the previous token and closes existing sessions. Every MCP request, including GET and DELETE, requires authentication; a 401 carries a `WWW-Authenticate` challenge for OAuth clients (see [Signing in MCP clients with OAuth](#signing-in-mcp-clients-with-oauth)).
 
 Put secrets in profile authentication fields. Provider URLs, command arguments and names are configuration returned by the management API.
 
@@ -157,7 +163,7 @@ The daemon writes one timestamped line per event to stdout (warnings and errors 
 2026-10-27 12:48:13.643 WARN  [http] request rejected method=POST path=/api/toolkits status=409 code=conflict
 ```
 
-Scopes are `server`, `http` (rejected and failed requests), `proxy` and `toolkit` (sessions opened and closed with a `reason`, upstream connection failures), `oauth` (authorization, refresh) and `update` (failed checks, updates and restarts). Profiles show as `provider/profile`. Errors log a code or name such as `TypeError:ECONNREFUSED`, never their message. `src/log.ts` holds the format.
+Scopes are `server`, `http` (rejected and failed requests), `proxy` and `toolkit` (sessions opened and closed with a `reason`, upstream connection failures), `oauth` (upstream authorization and refresh, MCP clients authorized) and `update` (failed checks, updates and restarts). Profiles show as `provider/profile`. Errors log a code or name such as `TypeError:ECONNREFUSED`, never their message. `src/log.ts` holds the format.
 
 Primary-source findings are in [docs/research/proxy-auth.md](docs/research/proxy-auth.md).
 

@@ -130,6 +130,9 @@ export type DeviceInput = { name: string; access: DeviceAccess }
 export type DevicePatch = { name?: string; access?: DeviceAccess }
 
 /** Whether the daemon still needs its first account, and where it can be made. */
+/** An MCP client asking to sign in; `clientHost` is the trustworthy part, its name is self-declared. */
+export type AuthorizationClient = { clientId: string; clientName: string; clientHost: string; redirectUri: string }
+
 export type SetupState = { needed: boolean; local: boolean; localUrl: string }
 export type SetupInput = { name: string; email: string; password: string }
 
@@ -261,6 +264,13 @@ export const api = {
   updateUser: (userId: string, patch: UserPatch) =>
     request<{ user: User }>("PATCH", `/api/users/${id(userId)}`, patch),
   deleteUser: (userId: string) => request<undefined>("DELETE", `/api/users/${id(userId)}`),
+
+  /** Checks an MCP client's OAuth request, given as the query it sent to /oauth/authorize. */
+  describeAuthorization: (params: Record<string, string>) =>
+    request<{ client: AuthorizationClient }>("GET", `/api/oauth/authorize?${new URLSearchParams(params)}`),
+  /** Answers it; returns the client URL to send the browser to. */
+  decideAuthorization: (params: Record<string, string>, approve: boolean) =>
+    request<{ redirect: string }>("POST", "/api/oauth/authorize", { ...params, approve }),
 
   listDevices: () => request<{ devices: Device[] }>("GET", "/api/devices"),
   createDevice: (input: DeviceInput) =>

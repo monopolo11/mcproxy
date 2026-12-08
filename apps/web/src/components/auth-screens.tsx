@@ -9,7 +9,7 @@ import { CopyButton } from "./copy-button"
 import { describedBy, ErrorText, Field, visibleError } from "./field"
 
 /** Column at a fixed top offset, so a message appearing never shifts the form. */
-function Gate({ title, children }: { title: string; children: ReactNode }) {
+export function AuthLayout({ title, children }: { title: string; children: ReactNode }) {
   return (
     <main className="flex min-h-full justify-center px-4 pt-[18vh] pb-4">
       <div className="grid w-full max-w-sm content-start gap-6">
@@ -42,7 +42,7 @@ export function SignInScreen() {
     },
   })
   return (
-    <Gate title="Sign in to mcproxy">
+    <AuthLayout title="Sign in to mcproxy">
       <form
         noValidate
         className="grid gap-4"
@@ -108,7 +108,7 @@ export function SignInScreen() {
         </form.Subscribe>
       </form>
       <p className="text-muted-foreground">Ask an admin for an account or a new password.</p>
-    </Gate>
+    </AuthLayout>
   )
 }
 
@@ -122,7 +122,7 @@ export function SetupScreen({ state }: { state: SetupState }) {
     const port = url.port || (url.protocol === "https:" ? "443" : "80")
     const tunnel = `ssh -L ${port}:127.0.0.1:${port} daemon-host`
     return (
-      <Gate title="Set up mcproxy">
+      <AuthLayout title="Set up mcproxy">
         <p>The first account is created from the daemon's own address. This page moves on to sign-in once it exists.</p>
         <ol className="grid gap-4">
           <li className="grid gap-1.5">
@@ -137,7 +137,7 @@ export function SetupScreen({ state }: { state: SetupState }) {
             </span>
           </li>
         </ol>
-      </Gate>
+      </AuthLayout>
     )
   }
 
@@ -163,7 +163,7 @@ function OwnerForm() {
     },
   ] as const
   return (
-    <Gate title="Create the owner account">
+    <AuthLayout title="Create the owner account">
       <p>Administers this daemon: its MCPs, users and access.</p>
       <form
         noValidate
@@ -207,7 +207,7 @@ function OwnerForm() {
           )}
         </form.Subscribe>
       </form>
-    </Gate>
+    </AuthLayout>
   )
 }
 
