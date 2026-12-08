@@ -327,6 +327,9 @@ export async function createProxyServer(options: ServerOptions = {}) {
         json(res, 200, protectedResourceMetadata(origin, url.pathname.slice(resourcePrefix.length)));
         return;
       }
+      // Other discovery probes get a 404, not the UI, so clients move on to the next URL.
+      if (url.pathname.startsWith("/.well-known/"))
+        throw new AppError("not_found", "Not found", 404);
       if (url.pathname === "/oauth/token" && method === "POST") {
         try {
           json(res, 200, authorization.exchange(new URLSearchParams((await raw(req)).toString())));

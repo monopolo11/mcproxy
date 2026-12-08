@@ -158,6 +158,12 @@ test("authorization refuses redirects the document does not list and reports den
     const foreign = await env.api(query({ resource: "https://other.example/mcps/local/a" }));
     assert.equal(foreign.data.error.code, "invalid_target");
 
+    assert.equal(
+      (await fetch(env.daemon.url + "/.well-known/openid-configuration")).status,
+      404,
+      "other discovery probes fall through to the next URL",
+    );
+
     const denied = await env.api("/api/oauth/authorize", "POST", { ...request, approve: false });
     const back = new URL(denied.data.redirect);
     assert.equal(back.searchParams.get("error"), "access_denied");

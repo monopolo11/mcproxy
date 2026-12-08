@@ -6,13 +6,26 @@ import { meQuery } from "@/lib/queries"
 import { AuthLayout } from "./auth-screens"
 import { ErrorText } from "./field"
 
+// The client's query, captured at load: the router may rewrite the URL's
+// search when it mounts, and values like `state` must reach the daemon as sent.
+// Clients always arrive here with a full page load.
+const loaded = Object.fromEntries(new URLSearchParams(window.location.search))
+
+const loopback = new Set(["localhost", "127.0.0.1", "[::1]"])
+/** Where the browser goes after the answer, when that is not the client's own host. */
+function destination(redirectUri: string, clientHost: string) {
+  const url = new URL(redirectUri)
+  if (url.protocol === "http:" && loopback.has(url.hostname)) return "this computer"
+  if (url.protocol === "https:") return url.host === clientHost ? undefined : url.host
+  return url.protocol + "//" + url.host
+}
+
 /**
- * Consent for an MCP client's OAuth request. The query is the client's own,
- * read raw so values like `state` reach the daemon exactly as sent. Allowing
- * gives the client a device with the signed-in user's access.
+ * Consent for an MCP client's OAuth request. Allowing gives the client a
+ * device with the signed-in user's access.
  */
 export function AuthorizePage() {
-  const [params] = useState(() => Object.fromEntries(new URLSearchParams(window.location.search)))
+  const params = loaded
   const me = useQuery(meQuery)
   const request = useQuery({
     queryKey: ["authorize", params],
@@ -36,7 +49,8 @@ export function AuthorizePage() {
         <ErrorText>{errorMessage(request.error)}</ErrorText>
       </AuthLayout>
     )
-  const { clientName, clientHost } = request.data.client
+  const { clientName, clientHost, redirectUri } = request.data.client
+  const returnsTo = destination(redirectUri, clientHost)
   if (sent)
     return (
       <AuthLayout title={`Back to ${clientName}`}>
@@ -51,6 +65,7 @@ export function AuthorizePage() {
           <span>from </span>
           <code className="font-mono text-xs">{clientHost}</code>
           <span> wants to use your MCPs as {me.data?.email ?? "you"}.</span>
+          {returnsTo ? <span> It returns to {returnsTo}.</span> : null}
         </p>
         <p>It gets a device with your access. Narrow or remove it under Devices.</p>
       </div>

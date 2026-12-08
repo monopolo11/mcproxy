@@ -129,10 +129,10 @@ export type Device = {
 export type DeviceInput = { name: string; access: DeviceAccess }
 export type DevicePatch = { name?: string; access?: DeviceAccess }
 
-/** Whether the daemon still needs its first account, and where it can be made. */
 /** An MCP client asking to sign in; `clientHost` is the trustworthy part, its name is self-declared. */
 export type AuthorizationClient = { clientId: string; clientName: string; clientHost: string; redirectUri: string }
 
+/** Whether the daemon still needs its first account, and where it can be made. */
 export type SetupState = { needed: boolean; local: boolean; localUrl: string }
 export type SetupInput = { name: string; email: string; password: string }
 
