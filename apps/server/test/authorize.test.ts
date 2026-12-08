@@ -177,6 +177,6 @@ test("authorization refuses redirects the document does not list and reports den
 });
 
 test("client metadata documents are never fetched from this machine or private networks", async () => {
-  for (const url of ["https://127.0.0.1/doc.json", "https://[::1]/doc.json", "https://10.1.2.3/doc.json", "https://[::ffff:127.0.0.1]/doc.json", "https://localhost/doc.json"])
+  for (const url of ["https://127.0.0.1/doc.json", "https://[::1]/doc.json", "https://10.1.2.3/doc.json", "https://[::ffff:127.0.0.1]/doc.json", "https://[64:ff9b:1::a00:1]/doc.json", "https://localhost/doc.json"])
     await assert.rejects(publicFetch(new URL(url)), { code: "EINTERNAL" }, url);
 });

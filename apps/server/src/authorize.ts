@@ -148,7 +148,7 @@ for (const [network, prefix] of [
 ] as const)
   internal.addSubnet(network, prefix, "ipv4");
 // IPv4-mapped IPv6 addresses already match the IPv4 rules above.
-for (const [network, prefix] of [["::", 127], ["64:ff9b::", 96], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const)
+for (const [network, prefix] of [["::", 127], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const)
   internal.addSubnet(network, prefix, "ipv6");
 const isInternal = (address: string) => internal.check(address, isIP(address) === 6 ? "ipv6" : "ipv4");
 const refused = () => Object.assign(new Error("Refusing an internal address"), { code: "EINTERNAL" });
