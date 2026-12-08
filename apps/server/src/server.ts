@@ -63,7 +63,7 @@ export interface ServerOptions {
   /** Enables `/api/update`; the daemon passes `gitSource`, tests a fake. */
   updates?: UpdateSource;
   /** Fetches MCP clients' metadata documents during authorization; tests pass a fake. */
-  clientFetch?: typeof fetch;
+  clientFetch?: (url: URL) => Promise<Response>;
 }
 export class Storage extends Context.Service<Storage, Store>()(
   "mcproxy/Storage",

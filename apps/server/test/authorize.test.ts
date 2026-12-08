@@ -8,6 +8,7 @@ import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { OAuthClientInformationMixed, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { createProxyServer } from "../src/server.js";
+import { publicFetch } from "../src/authorize.js";
 import { ownerOf } from "./owner.js";
 
 const clientId = "https://client.example/mcp-client.json";
@@ -123,7 +124,7 @@ test("an MCP client authorizes with its metadata document and gets a device", as
       body: new URLSearchParams({
         grant_type: "authorization_code",
         code,
-        code_verifier: "x".repeat(43),
+        code_verifier: await client.provider.codeVerifier(),
         client_id: clientId,
         redirect_uri: "http://127.0.0.1:43123/callback",
       }),
@@ -173,4 +174,9 @@ test("authorization refuses redirects the document does not list and reports den
   } finally {
     await env.close();
   }
+});
+
+test("client metadata documents are never fetched from this machine or private networks", async () => {
+  for (const url of ["https://127.0.0.1/doc.json", "https://[::1]/doc.json", "https://10.1.2.3/doc.json", "https://[::ffff:127.0.0.1]/doc.json", "https://localhost/doc.json"])
+    await assert.rejects(publicFetch(new URL(url)), { code: "EINTERNAL" }, url);
 });

@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import { lookup } from "node:dns";
+import { request } from "node:https";
+import { BlockList, isIP, type LookupFunction } from "node:net";
+import { Readable } from "node:stream";
 import { z } from "zod";
 import type { Access } from "./access.js";
 import { AppError } from "./model.js";
@@ -136,6 +140,46 @@ async function readLimited(response: Response, limit: number) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** Addresses a client metadata document may not live at: this machine and private networks. */
+const internal = new BlockList();
+for (const [network, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
+  ["172.16.0.0", 12], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 3],
+] as const)
+  internal.addSubnet(network, prefix, "ipv4");
+// IPv4-mapped IPv6 addresses already match the IPv4 rules above.
+for (const [network, prefix] of [["::", 127], ["64:ff9b::", 96], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const)
+  internal.addSubnet(network, prefix, "ipv6");
+const isInternal = (address: string) => internal.check(address, isIP(address) === 6 ? "ipv6" : "ipv4");
+const refused = () => Object.assign(new Error("Refusing an internal address"), { code: "EINTERNAL" });
+/** Resolves like `dns.lookup`, failing when any address is internal; the socket connects to what it returns. */
+const publicLookup: LookupFunction = (hostname, options, callback) =>
+  lookup(hostname, { ...options, all: true }, (error, addresses) => {
+    if (error) return callback(error, "");
+    if (!addresses.length || addresses.some((a) => isInternal(a.address))) return callback(refused(), "");
+    if (options.all) callback(null, addresses);
+    else callback(null, addresses[0]!.address, addresses[0]!.family);
+  });
+
+/**
+ * GETs a client metadata document from the public internet only (the draft's
+ * SSRF advice): no redirects, and loopback, private and link-local addresses
+ * are refused at connect time, so DNS cannot be rebound between check and use.
+ */
+export function publicFetch(url: URL): Promise<Response> {
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (isIP(host) && isInternal(host)) return Promise.reject(refused());
+  return new Promise((resolve, reject) => {
+    const req = request(
+      url,
+      { headers: { Accept: "application/json" }, lookup: publicLookup, signal: AbortSignal.timeout(5_000) },
+      (res) => resolve(new Response(Readable.toWeb(res) as ReadableStream, { status: res.statusCode ?? 0 })),
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 interface Grant {
   userId: string;
   clientId: string;
@@ -152,7 +196,7 @@ export class AuthorizationServer {
   constructor(
     private readonly access: Access,
     /** Fetches client metadata documents; tests pass a fake. */
-    private readonly fetchDocument: typeof fetch = fetch,
+    private readonly fetchDocument: (url: URL) => Promise<Response> = publicFetch,
   ) {}
 
   /**
@@ -240,11 +284,7 @@ export class AuthorizationServer {
   private async document(clientId: URL) {
     let response: Response;
     try {
-      response = await this.fetchDocument(clientId, {
-        headers: { Accept: "application/json" },
-        redirect: "manual",
-        signal: AbortSignal.timeout(5_000),
-      });
+      response = await this.fetchDocument(clientId);
     } catch {
       throw invalidClient("Could not fetch the client's metadata document");
     }

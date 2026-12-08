@@ -17,7 +17,8 @@ function destination(redirectUri: string, clientHost: string) {
   const url = new URL(redirectUri)
   if (url.protocol === "http:" && loopback.has(url.hostname)) return "this computer"
   if (url.protocol === "https:") return url.host === clientHost ? undefined : url.host
-  return url.protocol + "//" + url.host
+  // Custom schemes, e.g. `com.example.app:/callback`, often have no host.
+  return url.host ? `${url.protocol}//${url.host}` : redirectUri.split("?")[0]
 }
 
 /**
