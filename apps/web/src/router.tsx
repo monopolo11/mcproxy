@@ -5,6 +5,7 @@ import {
   createRouter,
   Outlet,
   redirect,
+  useRouterState,
 } from "@tanstack/react-router"
 import { PlusIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -14,6 +15,7 @@ import { ProfilePage } from "@/components/profile-page"
 import { ProviderDialog } from "@/components/provider-dialog"
 import { ProviderPage } from "@/components/provider-page"
 import { AccountPage } from "@/components/account-page"
+import { AuthorizePage } from "@/components/authorize-page"
 import { SetupScreen, SignInScreen } from "@/components/auth-screens"
 import { DevicePage } from "@/components/device-page"
 import { ClientSettings, DaemonSettings } from "@/components/settings-page"
@@ -45,6 +47,8 @@ const rootRoute = createRootRoute({
 function Gate() {
   const setup = useQuery(setupQuery)
   const me = useQuery(meQuery)
+  // Consent for an MCP client stands alone, without the app around it.
+  const standalone = useRouterState({ select: (state) => state.location.pathname === authorizeRoute.fullPath })
   if (setup.data?.needed) return <SetupScreen state={setup.data} />
   if (me.isPending || setup.isPending) return <Notice>Loading</Notice>
   if (me.isError) {
@@ -60,6 +64,7 @@ function Gate() {
       </div>
     )
   }
+  if (standalone) return <Outlet />
   return (
     <div className="flex h-full flex-col md:flex-row">
       <Sidebar />
@@ -116,6 +121,13 @@ const deviceRoute = createRoute({
   },
 })
 
+/** The daemon's OAuth authorization endpoint for MCP clients (see `authorize.ts` on the server). */
+const authorizeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/oauth/authorize",
+  component: AuthorizePage,
+})
+
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
@@ -162,6 +174,7 @@ const routeTree = rootRoute.addChildren([
   profileRoute,
   toolkitRoute,
   deviceRoute,
+  authorizeRoute,
   settingsRoute.addChildren([
     settingsIndexRoute,
     accountSettingsRoute,

@@ -36,6 +36,15 @@ import {
   type Remote,
 } from "./platform.js";
 import { OAuth, clientMetadataDocument, clientMetadataPath } from "./oauth.js";
+import {
+  AuthorizationServer,
+  authorizationServerMetadata,
+  authorizeDecision,
+  authorizeRequest,
+  protectedResourceMetadata,
+  resourceChallenge,
+  TokenError,
+} from "./authorize.js";
 import { discoverAuth } from "./discover.js";
 import { callbackCsp, callbackPage, type CallbackOutcome } from "./callback-page.js";
 import { ProxySessions, ProxyService, type CloseReason } from "./proxy.js";
@@ -53,6 +62,8 @@ export interface ServerOptions {
   remote?: Remote;
   /** Enables `/api/update`; the daemon passes `gitSource`, tests a fake. */
   updates?: UpdateSource;
+  /** Fetches MCP clients' metadata documents during authorization; tests pass a fake. */
+  clientFetch?: (url: URL) => Promise<Response>;
 }
 export class Storage extends Context.Service<Storage, Store>()(
   "mcproxy/Storage",
@@ -112,6 +123,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
       async (s) => s.close(),
     );
     const access = new Access(store);
+    const authorization = new AuthorizationServer(access, options.clientFetch);
     let base = "";
     const devOrigin = options.devOrigin ?? "http://127.0.0.1:5173";
     // The local development UI signs in through the loopback origin's instance.
@@ -264,12 +276,15 @@ export async function createProxyServer(options: ServerOptions = {}) {
           supplied !== undefined &&
           timingSafeEqual(Buffer.from(hash(supplied)), Buffer.from(tokenHash));
         const device = supplied && !own ? access.deviceByToken(supplied) : undefined;
-        if (!own && !device)
+        if (!own && !device) {
+          // Points OAuth-capable clients at this origin's authorization server.
+          res.setHeader("WWW-Authenticate", resourceChallenge(origin, url.pathname));
           throw new AppError(
             "unauthorized",
             `A valid ${subject} or device bearer token is required`,
             401,
           );
+        }
         if (!["GET", "POST", "DELETE"].includes(method ?? ""))
           throw new AppError("method_not_allowed", "Method not allowed", 405);
         return device
@@ -300,6 +315,30 @@ export async function createProxyServer(options: ServerOptions = {}) {
         const payload = method === "POST" ? await body(req) : undefined;
         return { ...check(), payload };
       };
+      if (url.pathname === "/.well-known/oauth-authorization-server" && method === "GET") {
+        json(res, 200, authorizationServerMetadata(origin));
+        return;
+      }
+      const resourcePrefix = "/.well-known/oauth-protected-resource";
+      if (
+        (url.pathname === resourcePrefix || url.pathname.startsWith(resourcePrefix + "/")) &&
+        method === "GET"
+      ) {
+        json(res, 200, protectedResourceMetadata(origin, url.pathname.slice(resourcePrefix.length)));
+        return;
+      }
+      // Other discovery probes get a 404, not the UI, so clients move on to the next URL.
+      if (url.pathname.startsWith("/.well-known/"))
+        throw new AppError("not_found", "Not found", 404);
+      if (url.pathname === "/oauth/token" && method === "POST") {
+        try {
+          json(res, 200, authorization.exchange(new URLSearchParams((await raw(req)).toString())));
+        } catch (error) {
+          if (!(error instanceof TokenError)) throw error;
+          json(res, 400, { error: error.error, error_description: error.message });
+        }
+        return;
+      }
       if (parts[0] === "mcps") {
         const provider = storage
           .allProviders()
@@ -750,6 +789,24 @@ export async function createProxyServer(options: ServerOptions = {}) {
           }
           if (parts.length === 4 && parts[3] === "test" && method === "POST") {
             json(res, 200, await toolkits.test(storage.toolkitGroup(t)));
+            return;
+          }
+        }
+        // An MCP client's authorization request, checked and then answered by the signed-in user.
+        if (url.pathname === "/api/oauth/authorize") {
+          if (method === "GET") {
+            const input = authorizeRequest.safeParse(Object.fromEntries(url.searchParams));
+            if (!input.success)
+              throw new AppError("invalid_request", "The client sent an incomplete authorization request");
+            json(res, 200, { client: await authorization.describe(input.data, origin) });
+            return;
+          }
+          if (method === "POST") {
+            const input = authorizeDecision.safeParse(await body(req));
+            if (!input.success)
+              throw new AppError("invalid_request", "The client sent an incomplete authorization request");
+            const { approve, ...request } = input.data;
+            json(res, 200, { redirect: await authorization.decide(request, origin, me.id, approve) });
             return;
           }
         }
