@@ -173,7 +173,14 @@ export function publicFetch(url: URL): Promise<Response> {
     const req = request(
       url,
       { headers: { Accept: "application/json" }, lookup: publicLookup, signal: AbortSignal.timeout(5_000) },
-      (res) => resolve(new Response(Readable.toWeb(res) as ReadableStream, { status: res.statusCode ?? 0 })),
+      (res) => {
+        // Only a 200 is a document; other statuses (204, 304, redirects) cannot carry one.
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`HTTP ${res.statusCode}`));
+        }
+        resolve(new Response(Readable.toWeb(res) as ReadableStream));
+      },
     );
     req.on("error", reject);
     req.end();
