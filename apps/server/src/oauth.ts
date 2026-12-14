@@ -5,9 +5,11 @@ import {
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { type OAuthClientInformationMixed } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { AppError } from "./model.js";
-import { Store, token } from "./store.js";
+import { Store, token, type Secret } from "./store.js";
 import { logger, reason } from "./log.js";
 const log = logger("oauth");
+const refreshMargin = 5 * 60_000;
+const minRefreshDelay = 60_000;
 const auth: typeof sdkAuth = (provider, options) =>
   sdkAuth(provider, {
     scope: provider.clientMetadata.scope,
@@ -37,6 +39,8 @@ export const clientMetadataDocument = (clientId: string, origins: string[]) => (
 });
 export class OAuth {
   private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private stopping = false;
   /**
    * `clientId` is the metadata document's URL. When set, an authorization
    * server that advertises `client_id_metadata_document_supported` gets it as
@@ -47,6 +51,48 @@ export class OAuth {
     private readonly base: () => string,
     private readonly clientId?: string,
   ) {}
+  /** Restore idle grants only after the daemon owns its listening ports. */
+  resume() {
+    for (const provider of this.store.allProviders()) {
+      for (const profile of this.store.allProfiles(provider.id)) {
+        if (profile.authType !== "oauth") continue;
+        try {
+          this.schedule(profile.id, this.store.secret(profile.id), 0);
+        } catch (error) {
+          log.warn("cannot restore refresh", {
+            profile: this.store.label(profile),
+            error: reason(error),
+          });
+        }
+      }
+    }
+  }
+  cancelRefresh(id: string) {
+    clearTimeout(this.timers.get(id));
+    this.timers.delete(id);
+  }
+  stopRefreshing() {
+    this.stopping = true;
+    for (const id of this.timers.keys()) this.cancelRefresh(id);
+  }
+  async dispose() {
+    this.stopRefreshing();
+    // Let an issuer's rotated refresh token reach disk before the store closes.
+    await Promise.allSettled(this.locks.values());
+  }
+  private schedule(id: string, secret: Secret, minimum = minRefreshDelay) {
+    this.cancelRefresh(id);
+    if (this.stopping || !secret.tokens?.refresh_token || !secret.expiresAt) return;
+    const delay = Math.max(minimum, secret.expiresAt - Date.now() - refreshMargin);
+    // Node turns delays beyond its signed 32-bit limit into a 1ms timeout.
+    const timer = setTimeout(() => {
+      void this.refresh(id, undefined, timer).catch((error) => {
+        log.warn("background refresh failed", { error: reason(error) });
+      });
+    }, Math.min(delay, 2_147_483_647));
+    timer.unref();
+    this.timers.set(id, timer);
+  }
   async exclusive<T>(id: string, run: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(id) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(run);
@@ -108,6 +154,10 @@ export class OAuth {
         ...(settings.scopes ? { scope: settings.scopes.join(" ") } : {}),
       },
       state: () => {
+        // The SDK falls back to interactive auth on network errors. A refresh
+        // must never use a pending reconnect's state or replace its verifier.
+        if (!flowState)
+          throw new AppError("refresh_failed", "Token refresh failed", 503);
         const p = read().pending;
         if (!p) throw new AppError("oauth_state", "No pending authorization");
         return p.state;
@@ -178,6 +228,8 @@ export class OAuth {
         if (scope === "all" || scope === "client") delete s.client;
         if (scope === "all" || scope === "discovery") delete s.discovery;
         this.store.saveSecret(id, s);
+        // Stop the SDK from registering a new client after a rejected grant.
+        throw new AppError("needs_auth", "Reconnect this profile", 401);
       },
     };
   }
@@ -307,6 +359,7 @@ export class OAuth {
         delete current.oauthError;
         this.store.saveSecret(found.id, current);
         this.store.update(found.id, { status: "ready" });
+        this.schedule(found.id, current);
         log.info("authorized", { profile: this.store.label(found) });
         return found.id;
       } catch (error) {
@@ -327,32 +380,52 @@ export class OAuth {
       }
     });
   }
-  async ready(id: string, rejectedToken?: string) {
+  ready(id: string, rejectedToken?: string) {
+    return this.refresh(id, rejectedToken);
+  }
+  private refresh(id: string, rejectedToken?: string, timer?: NodeJS.Timeout) {
     return this.exclusive(id, async () => {
+      // A foreground refresh or reconnect may have replaced this timer in the queue.
+      if (timer && this.timers.get(id) !== timer) return;
       const generation = this.store.generation(id);
       const p = this.store.profile(id);
-      const s = this.store.secret(id);
       if (p.authType !== "oauth") return;
+      const s = this.store.secret(id);
       if (!s.tokens)
         throw new AppError("needs_auth", "Connect this profile first", 401);
       if (rejectedToken && s.tokens.access_token !== rejectedToken) return;
-      if (rejectedToken || (s.expiresAt && s.expiresAt < Date.now() + 30_000)) {
-        const upstream = this.store.provider(p.providerId);
-        if (upstream.transport.type !== "http")
-          throw new Error("Invalid OAuth transport");
-        try {
-          await auth(this.provider(id), { serverUrl: upstream.transport.url });
-          log.info("token refreshed", { profile: this.store.label(p) });
-        } catch (error) {
-          log.warn("token refresh failed: profile needs reconnect", {
-            profile: this.store.label(p),
-            error: reason(error),
-          });
-          this.store.assertGeneration(id, generation);
+      const margin = timer ? refreshMargin : s.tokens.refresh_token ? 30_000 : 0;
+      if (!rejectedToken && (!s.expiresAt || s.expiresAt > Date.now() + margin)) {
+        if (timer) this.schedule(id, s);
+        return;
+      }
+      if (!s.tokens.refresh_token) {
+        this.store.update(id, { status: "needs_auth" });
+        throw new AppError("needs_auth", "Reconnect this profile", 401);
+      }
+      const upstream = this.store.provider(p.providerId);
+      if (upstream.transport.type !== "http")
+        throw new Error("Invalid OAuth transport");
+      try {
+        await auth(this.provider(id), { serverUrl: upstream.transport.url });
+        log.info("token refreshed", { profile: this.store.label(p) });
+      } catch (error) {
+        this.store.assertGeneration(id, generation);
+        const current = this.store.secret(id);
+        this.schedule(id, current);
+        log.warn("token refresh failed", {
+          profile: this.store.label(p),
+          error: reason(error),
+        });
+        if (!current.tokens?.refresh_token) {
           this.store.update(id, { status: "needs_auth" });
+          if (timer) return;
           throw new AppError("needs_auth", "Reconnect this profile", 401);
         }
+        if (timer || (!rejectedToken && s.expiresAt && s.expiresAt > Date.now())) return;
+        throw new AppError("refresh_failed", "Token refresh failed", 503);
       }
+      this.schedule(id, this.store.secret(id));
     });
   }
 }

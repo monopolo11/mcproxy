@@ -10,11 +10,12 @@ import { Vault } from "../src/platform.js";
 import { OAuth } from "../src/oauth.js";
 
 for (const dynamic of [false, true]) {
-  test(`challenge issuer discovery and isolated reconnect (${dynamic ? "dynamic" : "configured"} registration)`, async () => {
+  test(`challenge issuer discovery and isolated reconnect (${dynamic ? "dynamic" : "configured"} registration)`, async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "oauth-review-"));
     const store = new Store(dir, new Vault(randomBytes(32)));
     let base = "";
     let failExchange = false;
+    let unavailable = false;
     let issued = 0;
     let registrations = 0;
     const upstream = createServer((req, res) => {
@@ -34,8 +35,9 @@ for (const dynamic of [false, true]) {
         registrations++;
         json({ client_id: `registered-${registrations}`, redirect_uris: ["http://127.0.0.1:7433/oauth/callback"], token_endpoint_auth_method: "none" }, 201);
       } else if (req.url === "/token") {
-        if (failExchange) json({ error: "invalid_grant", error_description: "PRIVATE_PROVIDER_DETAIL" }, 400);
-        else json({ access_token: `access-${++issued}`, token_type: "Bearer", refresh_token: `refresh-${issued}` });
+        if (unavailable) json({ error: "server_error" }, 503);
+        else if (failExchange) json({ error: "invalid_grant", error_description: "PRIVATE_PROVIDER_DETAIL" }, 400);
+        else json({ access_token: `access-${++issued}`, token_type: "Bearer", refresh_token: `refresh-${issued}`, expires_in: 360 });
       } else { res.writeHead(404); res.end(); }
     });
     await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
@@ -65,6 +67,7 @@ for (const dynamic of [false, true]) {
       assert.equal(view().oauthStatus, "error");
       assert.doesNotMatch(JSON.stringify(view()), /PRIVATE_PROVIDER_DETAIL/);
       failExchange = false;
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
       await oauth.callback(await start(), "first");
       const working = store.secret(profile.id);
       assert.equal(working.tokens?.access_token, "access-1");
@@ -93,7 +96,28 @@ for (const dynamic of [false, true]) {
       assert.equal(view().oauthStatus, "idle");
       assert.equal(view().lastError, undefined);
       assert.equal(store.secret(profile.id).pending, undefined);
+
+      // A temporary refresh failure must leave a simultaneous reconnect intact.
+      await start();
+      const before = store.secret(profile.id);
+      unavailable = true;
+      t.mock.timers.tick(60_000);
+      await oauth.ready(profile.id);
+      assert.deepEqual(store.secret(profile.id), before);
+      assert.equal(view().status, "ready");
+      unavailable = false;
+      t.mock.timers.tick(60_000);
+      await oauth.ready(profile.id);
+      assert.equal(store.secret(profile.id).tokens?.access_token, "access-3");
+      assert.deepEqual(store.secret(profile.id).pending, before.pending);
+
+      failExchange = true;
+      t.mock.timers.tick(60_000);
+      await assert.rejects(oauth.ready(profile.id), { code: "needs_auth" });
+      assert.equal(view().status, "needs_auth");
+      assert.equal(store.secret(profile.id).tokens, undefined);
     } finally {
+      await oauth.dispose();
       store.close();
       upstream.closeAllConnections();
       await new Promise<void>((resolve) => upstream.close(() => resolve()));

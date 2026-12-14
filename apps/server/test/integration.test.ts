@@ -179,6 +179,7 @@ test("stdio preserves tools/resources/prompts, isolates profiles, rotates tokens
 async function httpFixture(oauth = false, bidirectional = false, clientIdDocuments = false) {
   let issued = "";
   let refreshes = 0;
+  let expiresIn = 1;
   let registrations = 0;
   let tokenClientId: string | null = null;
   let verifier = "";
@@ -240,7 +241,7 @@ async function httpFixture(oauth = false, bidirectional = false, clientIdDocumen
           return;
         }
       } else {
-        assert.equal(params.get("refresh_token"), "refresh-fixture");
+        assert.equal(params.get("refresh_token"), `refresh-fixture-${refreshes}`);
         refreshes++;
       }
       exchangeStarted?.();
@@ -249,8 +250,8 @@ async function httpFixture(oauth = false, bidirectional = false, clientIdDocumen
       reply(200, {
         access_token: issued,
         token_type: "Bearer",
-        refresh_token: "refresh-fixture",
-        expires_in: 1,
+        refresh_token: `refresh-fixture-${refreshes}`,
+        expires_in: expiresIn,
       });
       return;
     }
@@ -374,6 +375,9 @@ async function httpFixture(oauth = false, bidirectional = false, clientIdDocumen
     get refreshes() {
       return refreshes;
     },
+    set expiresIn(seconds: number) {
+      expiresIn = seconds;
+    },
     get registrations() {
       return registrations;
     },
@@ -453,6 +457,52 @@ test("HTTP relay preserves discovery and bidirectional messages", async () => {
     assert.ok(fixture.receivedRoots, "server request and client reply relayed");
     await connection.close();
   } finally {
+    await env.close();
+    await fixture.close();
+  }
+});
+test("idle OAuth profiles refresh before expiry and resume after restart", async (t) => {
+  const fixture = await httpFixture(true);
+  const env = await setup();
+  const minute = 60_000;
+  try {
+    fixture.callback = env.daemon.url + "/oauth/callback";
+    fixture.expiresIn = 3600;
+    const { data: { provider } } = await env.api("/api/providers", "POST", {
+      name: "OAuth", slug: "oauth", transport: { type: "http", url: fixture.base + "/mcp" },
+    });
+    const { data: { profile } } = await env.api(`/api/providers/${provider.id}/profiles`, "POST", {
+      name: "Idle", slug: "idle", auth: { type: "oauth" },
+    });
+    const { data } = await env.api(`/api/profiles/${profile.id}/oauth/start`, "POST");
+    const params = new URL(data.authorizationUrl).searchParams;
+    fixture.challenge = params.get("code_challenge")!;
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const callback = await fetch(`${env.daemon.url}/oauth/callback?state=${params.get("state")}&code=fake`);
+    assert.equal(callback.status, 200);
+    t.mock.timers.tick(55 * minute - 1);
+    assert.equal(fixture.refreshes, 0);
+    t.mock.timers.tick(1);
+    await t.waitFor(() => assert.equal(fixture.refreshes, 1));
+    await env.daemon.close();
+
+    t.mock.timers.tick(10 * minute);
+    // A timer due while sessions are closing must not start another exchange.
+    const closing = await createProxyServer({ stateDir: env.dir, port: 0 });
+    const closed = closing.close();
+    t.mock.timers.tick(45 * minute);
+    await closed;
+    assert.equal(fixture.refreshes, 1);
+
+    const restarted = await createProxyServer({ stateDir: env.dir, port: 0 });
+    try {
+      t.mock.timers.tick(1);
+      await t.waitFor(() => assert.equal(fixture.refreshes, 2));
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    t.mock.timers.reset();
     await env.close();
     await fixture.close();
   }
