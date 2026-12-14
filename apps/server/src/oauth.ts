@@ -83,7 +83,10 @@ export class OAuth {
   private schedule(id: string, secret: Secret, minimum = minRefreshDelay) {
     this.cancelRefresh(id);
     if (this.stopping || !secret.tokens?.refresh_token || !secret.expiresAt) return;
-    const delay = Math.max(minimum, secret.expiresAt - Date.now() - refreshMargin);
+    // Use the issued lifetime so restarting never moves a short grant's deadline.
+    const lifetime = secret.tokens.expires_in;
+    const margin = lifetime ? Math.min(refreshMargin, (lifetime * 1000) / 2) : refreshMargin;
+    const delay = Math.max(minimum, secret.expiresAt - Date.now() - margin);
     // Node turns delays beyond its signed 32-bit limit into a 1ms timeout.
     const timer = setTimeout(() => {
       void this.refresh(id, undefined, timer).catch((error) => {

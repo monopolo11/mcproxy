@@ -97,11 +97,16 @@ for (const dynamic of [false, true]) {
       assert.equal(view().lastError, undefined);
       assert.equal(store.secret(profile.id).pending, undefined);
 
-      // A temporary refresh failure must leave a simultaneous reconnect intact.
+      // A six-minute grant should last three minutes before the first refresh.
       await start();
       const before = store.secret(profile.id);
+      t.mock.timers.tick(180_000 - 1);
+      await oauth.ready(profile.id);
+      assert.deepEqual(store.secret(profile.id), before);
+
+      // A temporary refresh failure must leave a simultaneous reconnect intact.
       unavailable = true;
-      t.mock.timers.tick(60_000);
+      t.mock.timers.tick(1);
       await oauth.ready(profile.id);
       assert.deepEqual(store.secret(profile.id), before);
       assert.equal(view().status, "ready");
@@ -112,7 +117,7 @@ for (const dynamic of [false, true]) {
       assert.deepEqual(store.secret(profile.id).pending, before.pending);
 
       failExchange = true;
-      t.mock.timers.tick(60_000);
+      t.mock.timers.tick(180_000);
       await assert.rejects(oauth.ready(profile.id), { code: "needs_auth" });
       assert.equal(view().status, "needs_auth");
       assert.equal(store.secret(profile.id).tokens, undefined);
