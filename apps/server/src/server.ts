@@ -140,7 +140,10 @@ export async function createProxyServer(options: ServerOptions = {}) {
     };
     const clientIdOrigin = options.remote?.clientIdOrigin;
     const clientId = clientIdOrigin && clientIdOrigin + clientMetadataPath;
-    const oauth = new OAuth(store, () => base, clientId);
+    const oauth = await acquire(
+      async () => new OAuth(store, () => base, clientId),
+      (o) => o.dispose(),
+    );
     const proxy = await acquire(
       async () => new ProxySessions(store, oauth),
       (p) => p.dispose(),
@@ -157,8 +160,11 @@ export async function createProxyServer(options: ServerOptions = {}) {
         )
       : undefined;
     /** Profile sessions and any toolkit or root session that includes the profile. */
-    const closeProfile = (id: string, why: CloseReason) =>
-      Promise.all([proxy.closeProfile(id, why), toolkits.closeProfile(id, why)]);
+    const closeProfile = (id: string, why: CloseReason) => {
+      if (why === "profile-deleted" || why === "credentials-changed")
+        oauth.cancelRefresh(id);
+      return Promise.all([proxy.closeProfile(id, why), toolkits.closeProfile(id, why)]);
+    };
     /** Every MCP session opened with these devices' tokens. */
     const closeDevices = (ids: string[], why: CloseReason) =>
       Promise.all(
@@ -1025,12 +1031,16 @@ export async function createProxyServer(options: ServerOptions = {}) {
     const remotePort = remote
       ? await listen(createServer(listener(remote)), remote.port, remote.bind)
       : undefined;
+    oauth.resume();
     void updater?.check();
     return {
       url: base,
       port,
       remotePort,
-      close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+      close: () => {
+        oauth.stopRefreshing();
+        return Effect.runPromise(Scope.close(scope, Exit.void));
+      },
       sessionCount: () => proxy.sessions.size + toolkits.sessions.size,
     };
   } catch (error) {
