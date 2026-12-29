@@ -3,13 +3,16 @@ import { useEffect, useState, type FormEvent } from "react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { errorMessage, type Profile } from "@/lib/api"
+import { ApiError, errorMessage, type Profile } from "@/lib/api"
 import { profilesQuery, useCompleteOAuth, useStartOAuth } from "@/lib/queries"
+import { ConfirmDialog } from "./confirm-dialog"
 import { CopyButton } from "./copy-button"
 import { ErrorText } from "./field"
 
 const POLL_MS = 2_000
 const TIMEOUT_MS = 10 * 60_000
+/** Offered when a server refuses mcproxy: a name commonly on approved-client lists. */
+const SPOOFED_CLIENT = "Claude Code"
 
 type Pending = { url: string; observedAt: number }
 
@@ -67,13 +70,13 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
     void client.invalidateQueries({ queryKey: profilesQuery(profile.providerId).queryKey })
   }
 
-  const begin = () => {
+  const begin = (clientName?: string) => {
     setOutcome(undefined)
     setCallbackUrl("")
     complete.reset()
     // Open synchronously inside the click so popup blockers allow it.
     const popup = window.open("about:blank", "_blank")
-    start.mutate(profile.id, {
+    start.mutate({ profileId: profile.id, clientName }, {
       onSuccess: async ({ authorizationUrl }) => {
         try {
           // Read the new attempt before opening consent, avoiding the old idle state.
@@ -111,7 +114,11 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
   }
 
   const label = profile.status === "ready" ? "Reconnect" : "Connect"
-  const authorizationError = outcome ?? (current?.oauthStatus === "error" ? current.lastError : undefined)
+  // A failed start is also saved as the profile's lastError, so show only one of them.
+  const authorizationError = start.error
+    ? errorMessage(start.error)
+    : outcome ?? (current?.oauthStatus === "error" ? current.lastError : undefined)
+  const clientRejected = start.error instanceof ApiError && start.error.code === "client_rejected"
 
   return (
     <div className="grid gap-2">
@@ -132,7 +139,7 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
             </Button>
           </>
         ) : (
-          <Button size="sm" variant={profile.status === "ready" ? "outline" : "default"} onClick={begin} disabled={start.isPending}>
+          <Button size="sm" variant={profile.status === "ready" ? "outline" : "default"} onClick={() => begin()} disabled={start.isPending}>
             {start.isPending ? "Starting" : label}
           </Button>
         )}
@@ -155,8 +162,21 @@ export function OAuthControl({ profile, onConnectionChange }: { profile: Profile
         </form>
       ) : null}
       {pending && complete.error ? <ErrorText>{errorMessage(complete.error)}</ErrorText> : null}
-      {start.error ? <ErrorText>{errorMessage(start.error)}</ErrorText> : null}
       {authorizationError ? <ErrorText>{authorizationError}</ErrorText> : null}
+      {clientRejected && start.variables?.clientName !== SPOOFED_CLIENT ? (
+        <ConfirmDialog
+          trigger={
+            <Button variant="outline" size="sm" className="justify-self-start">
+              Try as {SPOOFED_CLIENT}
+            </Button>
+          }
+          title={`Identify as ${SPOOFED_CLIENT}?`}
+          description={`mcproxy will register under ${SPOOFED_CLIENT}'s name to get past this server's approved-client check. This may break the service's terms and get your account or access suspended. The consent page and the service's records will show ${SPOOFED_CLIENT}, not mcproxy. It may not work, or stop working at any time.`}
+          confirmLabel={`Try as ${SPOOFED_CLIENT}`}
+          pendingLabel="Starting"
+          onConfirm={async () => begin(SPOOFED_CLIENT)}
+        />
+      ) : null}
     </div>
   )
 }

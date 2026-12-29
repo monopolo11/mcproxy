@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { toast } from "sonner"
-import { api, type Profile, type Provider } from "@/lib/api"
+import { api, ApiError, type Profile, type Provider } from "@/lib/api"
 import { profilesQuery } from "@/lib/queries"
 import { OAuthControl } from "./oauth-control"
 import { ProfileDialog } from "./profile-dialog"
@@ -110,6 +110,29 @@ it("keeps reconnect pending while ready and displays denial or successful comple
   await flush()
   expect(container.textContent).not.toContain("Waiting for authorization")
   expect(authorized).toHaveBeenCalledWith("Work authorized")
+})
+
+it("offers another client name only after a refused registration, and asks first", async () => {
+  const refused = 'The authorization server refused to register "mcproxy" (HTTP 403).'
+  vi.mocked(api.listProfiles).mockResolvedValue({ profiles: [{ ...profile, oauthStatus: "error", lastError: refused }] })
+  const start = vi.spyOn(api, "startOAuth")
+    .mockRejectedValueOnce(new ApiError(400, "oauth_failed", "Authorization failed."))
+    .mockRejectedValue(new ApiError(400, "client_rejected", refused))
+  await act(async () => root.render(<QueryClientProvider client={client}><OAuthControl profile={profile} /></QueryClientProvider>))
+  await flush()
+  await click("Reconnect")
+  expect(container.textContent).not.toContain("Try as Claude Code")
+  await click("Reconnect")
+  expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+  await click("Try as Claude Code")
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("suspended")
+  expect(start).toHaveBeenLastCalledWith(profile.id, undefined)
+  const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].at(-1)!
+  await act(async () => confirm.click())
+  await flush()
+  expect(start).toHaveBeenLastCalledWith(profile.id, "Claude Code")
+  // Refused under that name too, so there is nothing left to offer.
+  expect(container.textContent).not.toContain("Try as Claude Code")
 })
 
 it("finishes a pending authorization from a pasted callback URL", async () => {

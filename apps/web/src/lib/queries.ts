@@ -203,7 +203,11 @@ export function useTestProfile() {
 }
 
 export function useStartOAuth() {
-  return useMutation({ gcTime: 0, mutationFn: (profileId: string) => api.startOAuth(profileId) })
+  return useMutation({
+    gcTime: 0,
+    mutationFn: ({ profileId, clientName }: { profileId: string; clientName?: string }) =>
+      api.startOAuth(profileId, clientName),
+  })
 }
 
 export function useCompleteOAuth() {

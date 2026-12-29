@@ -10,12 +10,48 @@ import { logger, reason } from "./log.js";
 const log = logger("oauth");
 const refreshMargin = 5 * 60_000;
 const minRefreshDelay = 60_000;
+/** The authorization server refused to register this client, e.g. it only accepts approved names. */
+class ClientRejected extends AppError {
+  constructor(
+    readonly clientName: string,
+    readonly upstreamStatus: number,
+  ) {
+    super(
+      "client_rejected",
+      `The authorization server refused to register "${clientName}" (HTTP ${upstreamStatus}). It may only accept approved clients`,
+    );
+  }
+}
+/** The authorization server refused to register this callback URL, e.g. it only accepts loopback ones. */
+class CallbackRejected extends AppError {
+  constructor() {
+    super("invalid_redirect_uri", "The authorization server refused mcproxy's callback URL");
+  }
+}
 const auth: typeof sdkAuth = (provider, options) =>
   sdkAuth(provider, {
     scope: provider.clientMetadata.scope,
     ...options,
-    fetchFn: (url, init) =>
-      fetch(url, { ...init, signal: AbortSignal.timeout(15_000) }),
+    fetchFn: async (url, init) => {
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
+      if ([400, 401, 403].includes(response.status)) {
+        // The SDK reports a refused registration like any other server error.
+        const discovery = await provider.discoveryState?.();
+        // Same fallback as the SDK when the server publishes no metadata.
+        const endpoint =
+          discovery &&
+          (discovery.authorizationServerMetadata?.registration_endpoint ??
+            new URL("/register", discovery.authorizationServerUrl));
+        if (endpoint && new URL(endpoint).href === String(url)) {
+          const body: unknown = await response.clone().json().catch(() => undefined);
+          if (typeof body === "object" && body && "error" in body && body.error === "invalid_redirect_uri")
+            throw new CallbackRejected();
+          if (response.status !== 400)
+            throw new ClientRejected(provider.clientMetadata.client_name ?? "", response.status);
+        }
+      }
+      return response;
+    },
   });
 /** Where an origin set as MCPROXY_CLIENT_ID_ORIGIN publishes the document below. */
 export const clientMetadataPath = "/oauth/client-metadata.json";
@@ -110,6 +146,7 @@ export class OAuth {
     id: string,
     onRedirect?: (url: string) => void,
     flowState?: string,
+    clientName?: string,
   ): OAuthClientProvider {
     const generation = this.store.generation(id);
     const read = () => {
@@ -147,9 +184,10 @@ export class OAuth {
     return {
       redirectUrl,
       // A client registered by hand always wins, so the URL only replaces registration.
-      ...(this.clientId && !settings.clientId ? { clientMetadataUrl: this.clientId } : {}),
+      ...(this.clientId && !settings.clientId && !clientName ? { clientMetadataUrl: this.clientId } : {}),
       clientMetadata: {
         ...clientFields,
+        ...(clientName ? { client_name: clientName } : {}),
         redirect_uris: [redirectUrl],
         token_endpoint_auth_method: settings.clientSecret
           ? "client_secret_post"
@@ -240,8 +278,12 @@ export class OAuth {
    * Begins authorization from `origin`, the UI's origin, so the upstream
    * redirects back to a callback that browser can reach. A client registered
    * by hand keeps the loopback callback, which is what its owner registered.
+   * So does a server that refuses this origin's callback; a browser that
+   * cannot reach loopback finishes by pasting the callback URL.
+   * `clientName` registers this attempt under another client's name, for
+   * servers that refuse mcproxy; it is not remembered for the next one.
    */
-  async start(id: string, origin = this.base()) {
+  async start(id: string, origin = this.base(), clientName?: string) {
     return this.exclusive(id, async () => {
       const p = this.store.profile(id);
       const upstream = this.store.provider(p.providerId);
@@ -268,34 +310,51 @@ export class OAuth {
         });
         const { resourceMetadataUrl } = extractWWWAuthenticateParams(response);
         await response.body?.cancel();
-        await auth(
-          this.provider(
-            id,
-            (url) => { authorizationUrl = url; },
-            secret.pending.state,
-          ),
-          { serverUrl: upstream.transport.url, resourceMetadataUrl },
-        );
+        const { state, redirectUri } = secret.pending;
+        const serverUrl = upstream.transport.url;
+        const attempt = () =>
+          auth(
+            this.provider(id, (url) => { authorizationUrl = url; }, state, clientName),
+            { serverUrl, resourceMetadataUrl },
+          );
+        const loopback = `${this.base()}/oauth/callback`;
+        await attempt().catch((error) => {
+          if (!(error instanceof CallbackRejected) || redirectUri === loopback) throw error;
+          log.warn("callback refused, retrying with loopback", {
+            profile: this.store.label(p),
+            error: reason(error),
+          });
+          this.store.assertGeneration(id, generation);
+          const current = this.store.secret(id);
+          if (current.pending?.state !== state) throw error;
+          current.pending.redirectUri = loopback;
+          this.store.saveSecret(id, current);
+          return attempt();
+        });
         if (!authorizationUrl)
           throw new Error("Authorization did not produce a redirect");
       } catch (error) {
+        const rejected = error instanceof ClientRejected ? error : undefined;
+        const failure =
+          rejected ??
+          (error instanceof CallbackRejected ? error : undefined) ??
+          new AppError("oauth_failed", "Authorization failed. Connect again to retry");
         log.warn("authorization start failed", {
           profile: this.store.label(p),
           error: reason(error),
+          status: rejected?.upstreamStatus,
+          client: rejected?.clientName,
         });
         this.store.assertGeneration(id, generation);
         const current = this.store.secret(id);
         if (current.pending?.state === secret.pending.state) {
           delete current.pending;
-          current.oauthError = "Authorization failed. Connect again to retry";
+          current.oauthError = failure.message;
           this.store.saveSecret(id, current);
         }
-        throw new AppError(
-          "oauth_failed",
-          "Authorization failed. Connect again to retry",
-        );
+        throw failure;
       }
-      log.info("authorization started", { profile: this.store.label(p) });
+      log.info("authorization started", { profile: this.store.label(p), client: clientName });
       return { authorizationUrl };
     });
   }
