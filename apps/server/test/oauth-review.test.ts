@@ -195,9 +195,10 @@ test("a refused registration is named in the log and can be retried under anothe
   const dir = await mkdtemp(join(tmpdir(), "oauth-rejected-"));
   const store = new Store(dir, new Vault(randomBytes(32)));
   let base = "";
+  let metadata = true;
   // Like Figma: a plain-text 403 for any client name that is not approved.
   const upstream = createServer(async (req, res) => {
-    if (req.url?.includes("oauth-authorization-server")) {
+    if (metadata && req.url?.includes("oauth-authorization-server")) {
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] }));
     } else if (req.url === "/register") {
@@ -234,6 +235,10 @@ test("a refused registration is named in the log and can be retried under anothe
     assert.equal(view().oauthStatus, "pending");
 
     // The borrowed name is for one attempt; the next one is mcproxy again.
+    await assert.rejects(oauth.start(profile.id), { code: "client_rejected" });
+
+    // Without server metadata the SDK registers at /register.
+    metadata = false;
     await assert.rejects(oauth.start(profile.id), { code: "client_rejected" });
   } finally {
     await oauth.dispose();

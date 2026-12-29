@@ -31,7 +31,11 @@ const auth: typeof sdkAuth = (provider, options) =>
       if (response.status === 401 || response.status === 403) {
         // The SDK reports a refused registration like any other server error.
         const discovery = await provider.discoveryState?.();
-        const endpoint = discovery?.authorizationServerMetadata?.registration_endpoint;
+        // Same fallback as the SDK when the server publishes no metadata.
+        const endpoint =
+          discovery &&
+          (discovery.authorizationServerMetadata?.registration_endpoint ??
+            new URL("/register", discovery.authorizationServerUrl));
         if (endpoint && new URL(endpoint).href === String(url)) {
           await response.body?.cancel();
           throw new ClientRejected(provider.clientMetadata.client_name ?? "", response.status);
