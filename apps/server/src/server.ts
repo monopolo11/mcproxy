@@ -16,6 +16,7 @@ import {
   profileInput,
   profilePatch,
   oauthCallbackInput,
+  oauthStartInput,
   toolkitInput,
   toolkitPatch,
   compatible,
@@ -89,8 +90,10 @@ async function raw(req: IncomingMessage) {
   }
   return Buffer.concat(chunks);
 }
-async function body(req: IncomingMessage) {
+/** Parses a JSON body; `empty` stands in when none was sent. */
+async function body(req: IncomingMessage, empty?: unknown) {
   const data = await raw(req);
+  if (!data.length && empty !== undefined) return empty;
   try {
     return JSON.parse(data.toString()) as unknown;
   } catch {
@@ -708,7 +711,8 @@ export async function createProxyServer(options: ServerOptions = {}) {
             parts[4] === "start" &&
             method === "POST"
           ) {
-            const authorization = await oauth.start(id, origin);
+            const { clientName } = oauthStartInput.parse(await body(req, {}));
+            const authorization = await oauth.start(id, origin, clientName);
             json(res, 200, authorization);
             return;
           }

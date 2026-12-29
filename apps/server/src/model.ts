@@ -67,6 +67,8 @@ export const profilePatch = z.object({
   name: name.optional(),
   auth: authInput.optional(),
 });
+/** `clientName` registers with the authorization server under another client's name. */
+export const oauthStartInput = z.object({ clientName: name.optional() });
 /** A callback URL pasted by hand when the browser could not reach `/oauth/callback`. */
 export const oauthCallbackInput = z.object({ url: z.string().trim().min(1).max(8192) });
 const profileIds = z.array(z.string().min(1).max(64)).max(64);

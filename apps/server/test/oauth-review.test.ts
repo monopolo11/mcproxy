@@ -190,3 +190,56 @@ test("profiles API reports denied and failed first authorizations with safe HTML
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a refused registration is named in the log and can be retried under another client name", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "oauth-rejected-"));
+  const store = new Store(dir, new Vault(randomBytes(32)));
+  let base = "";
+  // Like Figma: a plain-text 403 for any client name that is not approved.
+  const upstream = createServer(async (req, res) => {
+    if (req.url?.includes("oauth-authorization-server")) {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ issuer: base, authorization_endpoint: `${base}/authorize`, token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] }));
+    } else if (req.url === "/register") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const client = JSON.parse(body);
+      if (client.client_name !== "Approved Client") {
+        res.writeHead(403);
+        res.end("PRIVATE_PROVIDER_DETAIL");
+        return;
+      }
+      res.writeHead(201, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ...client, client_id: "approved" }));
+    } else { res.writeHead(404); res.end(); }
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const address = upstream.address();
+  assert.ok(address && typeof address !== "string");
+  base = `http://127.0.0.1:${address.port}`;
+  const oauth = new OAuth(store, () => "http://127.0.0.1:7433");
+  const provider = store.createProvider({ name: "Fixture", slug: "fixture", transport: { type: "http", url: `${base}/mcp` } });
+  const { profile } = store.createProfile(provider.id, { name: "A", slug: "a", auth: { type: "oauth" } });
+  const view = () => store.view(store.profile(profile.id), "http://localhost");
+  const warn = t.mock.method(console, "warn", () => {});
+  try {
+    await assert.rejects(oauth.start(profile.id), { code: "client_rejected" });
+    const logged = warn.mock.calls.map((call) => String(call.arguments[0])).join("\n");
+    assert.match(logged, /profile=fixture\/a error=client_rejected status=403 client=mcproxy/);
+    assert.match(view().lastError!, /refused to register "mcproxy" \(HTTP 403\)/);
+    assert.doesNotMatch(logged + JSON.stringify(view()), /PRIVATE_PROVIDER_DETAIL/);
+
+    const { authorizationUrl } = await oauth.start(profile.id, undefined, "Approved Client");
+    assert.equal(new URL(authorizationUrl).searchParams.get("client_id"), "approved");
+    assert.equal(view().oauthStatus, "pending");
+
+    // The borrowed name is for one attempt; the next one is mcproxy again.
+    await assert.rejects(oauth.start(profile.id), { code: "client_rejected" });
+  } finally {
+    await oauth.dispose();
+    store.close();
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

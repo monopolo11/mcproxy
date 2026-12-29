@@ -313,8 +313,9 @@ export const api = {
     request<undefined>("DELETE", `/api/profiles/${id(profileId)}`),
   rotateToken: (owner: TokenOwner) => request<{ accessToken: string }>("POST", tokenPath(owner)),
   revealToken: (owner: TokenOwner) => request<{ accessToken: string }>("GET", tokenPath(owner)),
-  startOAuth: (profileId: string) =>
-    request<{ authorizationUrl: string }>("POST", `/api/profiles/${id(profileId)}/oauth/start`),
+  /** `clientName` registers under another client's name, for servers that refuse mcproxy. */
+  startOAuth: (profileId: string, clientName?: string) =>
+    request<{ authorizationUrl: string }>("POST", `/api/profiles/${id(profileId)}/oauth/start`, { clientName }),
   /** Finishes a pending authorization with a callback URL the user pasted. */
   completeOAuth: (profileId: string, url: string) =>
     request<{ profile: Profile }>("POST", `/api/profiles/${id(profileId)}/oauth/callback`, { url }),
