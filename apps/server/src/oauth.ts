@@ -22,13 +22,19 @@ class ClientRejected extends AppError {
     );
   }
 }
+/** The authorization server refused to register this callback URL, e.g. it only accepts loopback ones. */
+class CallbackRejected extends AppError {
+  constructor() {
+    super("invalid_redirect_uri", "The authorization server refused mcproxy's callback URL");
+  }
+}
 const auth: typeof sdkAuth = (provider, options) =>
   sdkAuth(provider, {
     scope: provider.clientMetadata.scope,
     ...options,
     fetchFn: async (url, init) => {
       const response = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
-      if (response.status === 401 || response.status === 403) {
+      if ([400, 401, 403].includes(response.status)) {
         // The SDK reports a refused registration like any other server error.
         const discovery = await provider.discoveryState?.();
         // Same fallback as the SDK when the server publishes no metadata.
@@ -37,8 +43,11 @@ const auth: typeof sdkAuth = (provider, options) =>
           (discovery.authorizationServerMetadata?.registration_endpoint ??
             new URL("/register", discovery.authorizationServerUrl));
         if (endpoint && new URL(endpoint).href === String(url)) {
-          await response.body?.cancel();
-          throw new ClientRejected(provider.clientMetadata.client_name ?? "", response.status);
+          const body: unknown = await response.clone().json().catch(() => undefined);
+          if (typeof body === "object" && body && "error" in body && body.error === "invalid_redirect_uri")
+            throw new CallbackRejected();
+          if (response.status !== 400)
+            throw new ClientRejected(provider.clientMetadata.client_name ?? "", response.status);
         }
       }
       return response;
@@ -269,6 +278,8 @@ export class OAuth {
    * Begins authorization from `origin`, the UI's origin, so the upstream
    * redirects back to a callback that browser can reach. A client registered
    * by hand keeps the loopback callback, which is what its owner registered.
+   * So does a server that refuses this origin's callback; a browser that
+   * cannot reach loopback finishes by pasting the callback URL.
    * `clientName` registers this attempt under another client's name, for
    * servers that refuse mcproxy; it is not remembered for the next one.
    */
@@ -299,21 +310,34 @@ export class OAuth {
         });
         const { resourceMetadataUrl } = extractWWWAuthenticateParams(response);
         await response.body?.cancel();
-        await auth(
-          this.provider(
-            id,
-            (url) => { authorizationUrl = url; },
-            secret.pending.state,
-            clientName,
-          ),
-          { serverUrl: upstream.transport.url, resourceMetadataUrl },
-        );
+        const { state, redirectUri } = secret.pending;
+        const serverUrl = upstream.transport.url;
+        const attempt = () =>
+          auth(
+            this.provider(id, (url) => { authorizationUrl = url; }, state, clientName),
+            { serverUrl, resourceMetadataUrl },
+          );
+        const loopback = `${this.base()}/oauth/callback`;
+        await attempt().catch((error) => {
+          if (!(error instanceof CallbackRejected) || redirectUri === loopback) throw error;
+          log.warn("callback refused, retrying with loopback", {
+            profile: this.store.label(p),
+            error: reason(error),
+          });
+          this.store.assertGeneration(id, generation);
+          const current = this.store.secret(id);
+          if (current.pending?.state !== state) throw error;
+          current.pending.redirectUri = loopback;
+          this.store.saveSecret(id, current);
+          return attempt();
+        });
         if (!authorizationUrl)
           throw new Error("Authorization did not produce a redirect");
       } catch (error) {
         const rejected = error instanceof ClientRejected ? error : undefined;
         const failure =
           rejected ??
+          (error instanceof CallbackRejected ? error : undefined) ??
           new AppError("oauth_failed", "Authorization failed. Connect again to retry");
         log.warn("authorization start failed", {
           profile: this.store.label(p),
