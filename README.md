@@ -158,7 +158,7 @@ Genuinely unsolicited HTTP messages and stdio notifications/requests use the dow
 
 Downstream event-ID replay, end-to-end SSE resumption and replay across daemon restarts are not provided. A disconnect can lose messages already handed to a stream. Clients must reconnect and initialize after restart or queue overflow. Authentication scope challenges do not automatically add new scopes; reconnect with the required scopes in the profile.
 
-There are at most 256 active downstream sessions. Request bodies are limited to 1 MiB. The proxy does not log request bodies, headers, stderr, authorization URLs or upstream error text. Protocol error objects from an upstream are intentionally preserved, so an upstream remains responsible for keeping secrets out of its own MCP results and errors. Only configure upstream servers and stdio commands you trust.
+There are at most 256 active downstream sessions, profile, toolkit and root sessions together. When they are all taken, a new session closes the one idle longest, whose client then gets 404 `Session not found` and initializes again. A session with a request in progress is never closed for this (an open GET stream is not one); when every session has one, the new session is refused with `session_limit` (503). Request bodies are limited to 1 MiB. The proxy does not log request bodies, headers, stderr, authorization URLs or upstream error text. Protocol error objects from an upstream are intentionally preserved, so an upstream remains responsible for keeping secrets out of its own MCP results and errors. Only configure upstream servers and stdio commands you trust.
 
 ## Logs
 

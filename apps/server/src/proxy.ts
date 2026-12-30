@@ -6,6 +6,7 @@ import { Context, Effect, Exit, Scope } from "effect";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { DownstreamTransport } from "./downstream.js";
+import { SessionLimit, type Slot } from "./session-limit.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
@@ -21,6 +22,7 @@ const log = logger("proxy");
 /** Why a downstream session closed; profile and toolkit sessions share these. */
 export type CloseReason =
   | "idle"
+  | "session-limit"
   | "client-closed"
   | "upstream-closed"
   | "relay-failed"
@@ -47,6 +49,7 @@ interface Session {
   up: Transport;
   scope: Scope.Closeable;
   touched: number;
+  slot: Slot;
   pending: JSONRPCMessage[];
   pendingBytes: number;
   get?: ServerResponse;
@@ -67,6 +70,8 @@ export function upstreamFailureMessage(error: unknown) {
 
 export class ProxySessions {
   readonly sessions = new Map<string, Session>();
+  /** Shared with toolkit and root sessions. */
+  readonly limit = new SessionLimit();
   private stopping = false;
   private readonly timer: ReturnType<typeof setInterval>;
   constructor(
@@ -129,6 +134,7 @@ export class ProxySessions {
     const s = this.sessions.get(id);
     if (!s) return;
     this.sessions.delete(id);
+    this.limit.release(s.slot);
     log.info("session closed", { session: id, profile: s.label, reason: why });
     s.pending.length = 0;
     s.pendingBytes = 0;
@@ -179,12 +185,11 @@ export class ProxySessions {
           "Initialize a new session",
           400,
         );
-      if (this.sessions.size >= 256)
-        throw new AppError("session_limit", "Too many sessions", 503);
       const id = randomUUID();
       const scope = Scope.makeUnsafe();
       const generation = this.store.generation(profile.id);
       const up = await this.upstream(profile);
+      let slot: Slot;
       try {
         this.store.assertGeneration(profile.id, generation);
         if (this.stopping)
@@ -200,6 +205,8 @@ export class ProxySessions {
             "Profile changed. Initialize again",
             401,
           );
+        // Claimed last, so a request refused above closes no one's session.
+        slot = this.limit.claim(() => void this.close(id, "session-limit"));
       } catch (error) {
         await up.close().catch(() => {});
         throw error;
@@ -215,6 +222,7 @@ export class ProxySessions {
         down,
         scope,
         touched: Date.now(),
+        slot,
         pending: [],
         pendingBytes: 0,
       };
@@ -305,7 +313,7 @@ export class ProxySessions {
         );
       }
       log.info("session opened", { session: id, profile: currentSession.label });
-    }
+    } else if (req.method !== "GET") this.limit.begin(session.slot);
     session.touched = Date.now();
     const active = session;
     try {
@@ -325,6 +333,8 @@ export class ProxySessions {
       if (initializedSessionId)
         await this.close(initializedSessionId, "initialize-rejected");
       throw error;
+    } finally {
+      if (req.method !== "GET") this.limit.end(active.slot);
     }
     if (req.method === "DELETE" && header)
       await this.close(header, "client-closed");

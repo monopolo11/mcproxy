@@ -16,6 +16,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { DownstreamTransport } from "./downstream.js";
 import { AppError } from "./model.js";
+import type { Slot } from "./session-limit.js";
 import { ProxySessions, listAllTools, upstreamFailureMessage, type CloseReason } from "./proxy.js";
 import type { Group, GroupMember } from "./store.js";
 import { logger, reason } from "./log.js";
@@ -45,6 +46,7 @@ interface Session {
   down: DownstreamTransport;
   server: Server;
   touched: number;
+  slot: Slot;
 }
 
 /**
@@ -68,6 +70,7 @@ export class ToolkitSessions {
     const s = this.sessions.get(id);
     if (!s) return;
     this.sessions.delete(id);
+    this.proxy.limit.release(s.slot);
     log.info("session closed", { session: id, ...s.log, reason: why });
     s.down.onclose = undefined;
     await Promise.allSettled([
@@ -136,8 +139,6 @@ export class ToolkitSessions {
           "Initialize a new session",
           400,
         );
-      if (this.sessions.size + this.proxy.sessions.size >= 256)
-        throw new AppError("session_limit", "Too many sessions", 503);
       const id = randomUUID();
       session = this.create(id, group, principal);
       this.sessions.set(id, session);
@@ -153,7 +154,7 @@ export class ToolkitSessions {
         ...group.log,
         members: session.members.length,
       });
-    }
+    } else if (req.method !== "GET") this.proxy.limit.begin(session.slot);
     session.touched = Date.now();
     try {
       const status = await session.down.handleNodeRequest(
@@ -167,6 +168,8 @@ export class ToolkitSessions {
     } catch (error) {
       if (created) await this.close(created, "initialize-rejected");
       throw error;
+    } finally {
+      if (req.method !== "GET") this.proxy.limit.end(session.slot);
     }
     if (req.method === "DELETE" && header)
       await this.close(header, "client-closed");
@@ -191,6 +194,7 @@ export class ToolkitSessions {
       down,
       server,
       touched: Date.now(),
+      slot: this.proxy.limit.claim(() => void this.close(id, "session-limit")),
     };
     server.setRequestHandler(ListToolsRequestSchema, async () => {
       const lists = await Promise.allSettled(
