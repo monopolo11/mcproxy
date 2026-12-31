@@ -471,7 +471,7 @@ test("idle OAuth profiles refresh before expiry and resume after restart", async
     const { data: { provider } } = await env.api("/api/providers", "POST", {
       name: "OAuth", slug: "oauth", transport: { type: "http", url: fixture.base + "/mcp" },
     });
-    const { data: { profile } } = await env.api(`/api/providers/${provider.id}/profiles`, "POST", {
+    const { data: { profile, accessToken } } = await env.api(`/api/providers/${provider.id}/profiles`, "POST", {
       name: "Idle", slug: "idle", auth: { type: "oauth" },
     });
     const { data } = await env.api(`/api/profiles/${profile.id}/oauth/start`, "POST");
@@ -487,11 +487,14 @@ test("idle OAuth profiles refresh before expiry and resume after restart", async
     await env.daemon.close();
 
     t.mock.timers.tick(10 * minute);
-    // A timer due while sessions are closing must not start another exchange.
+    // Neither a timer due while sessions are closing nor ending a session
+    // whose token has expired may start another exchange.
     const closing = await createProxyServer({ stateDir: env.dir, port: 0 });
+    const session = await connect(`${closing.url}/mcps/oauth/idle`, accessToken);
     const closed = closing.close();
-    t.mock.timers.tick(45 * minute);
+    t.mock.timers.tick(50 * minute);
     await closed;
+    await session.close();
     assert.equal(fixture.refreshes, 1);
 
     const restarted = await createProxyServer({ stateDir: env.dir, port: 0 });

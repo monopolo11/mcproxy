@@ -447,6 +447,8 @@ export class OAuth {
   }
   private refresh(id: string, rejectedToken?: string, timer?: NodeJS.Timeout) {
     return this.exclusive(id, async () => {
+      // Requests that end sessions during shutdown use the stored token as it is.
+      if (this.stopping) return;
       // A foreground refresh or reconnect may have replaced this timer in the queue.
       if (timer && this.timers.get(id) !== timer) return;
       const generation = this.store.generation(id);

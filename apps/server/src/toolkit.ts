@@ -38,6 +38,7 @@ interface Member extends GroupMember {
   tools: Map<string, string>;
 }
 interface Session {
+  id: string;
   groupId: string;
   /** Whose token opened it: `endpoint` or `device:<id>`; only they may use it. */
   principal: string;
@@ -57,6 +58,8 @@ interface Session {
  */
 export class ToolkitSessions {
   readonly sessions = new Map<string, Session>();
+  /** Teardowns in progress. Their sessions have left the map, so `dispose` waits for them here. */
+  private readonly closing = new Set<Promise<unknown>>();
   private stopping = false;
   private readonly timer: ReturnType<typeof setInterval>;
   constructor(private readonly proxy: ProxySessions) {
@@ -73,10 +76,13 @@ export class ToolkitSessions {
     this.proxy.limit.release(s.slot);
     log.info("session closed", { session: id, ...s.log, reason: why });
     s.down.onclose = undefined;
-    await Promise.allSettled([
+    const closed = Promise.allSettled([
       s.server.close(),
       ...s.members.map((m) => disconnect(m)),
     ]);
+    this.closing.add(closed);
+    await closed;
+    this.closing.delete(closed);
   }
   /** Closes every session of a toolkit or provider root. */
   async closeGroup(groupId: string, why: CloseReason) {
@@ -106,9 +112,8 @@ export class ToolkitSessions {
   async dispose() {
     this.stopping = true;
     clearInterval(this.timer);
-    await Promise.all(
-      [...this.sessions.keys()].map((id) => this.close(id, "shutdown")),
-    );
+    for (const id of [...this.sessions.keys()]) void this.close(id, "shutdown");
+    await Promise.all(this.closing);
   }
   async handle(
     group: Group,
@@ -187,6 +192,7 @@ export class ToolkitSessions {
       void this.close(id, "client-closed");
     };
     const session: Session = {
+      id,
       groupId: group.id,
       principal,
       log: group.log,
@@ -263,6 +269,9 @@ export class ToolkitSessions {
       let up: Transport | undefined;
       try {
         up = await this.proxy.upstream(member.profile);
+        // A request can outlive its session; an upstream opened now might never close.
+        if (!this.sessions.has(session.id))
+          throw new McpError(ErrorCode.ConnectionClosed, "Session closed");
         await client.connect(up, { timeout: 10_000 });
       } catch (error) {
         log.warn("member connect failed", {

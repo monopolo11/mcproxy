@@ -7,7 +7,10 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
-import { Context, Effect, Exit, Scope } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import { ZodError } from "zod";
 import { isAPIError } from "better-auth/api";
 import {
@@ -109,11 +112,12 @@ export async function createProxyServer(options: ServerOptions = {}) {
       Effect.acquireRelease(
         Effect.tryPromise({
           try: open,
-          catch: () =>
+          catch: (cause) =>
             new AppError(
               "startup_failed",
               "Could not initialize local service",
               500,
+              { cause },
             ),
         }),
         (a) => Effect.promise(() => close(a)),
@@ -1027,8 +1031,8 @@ export async function createProxyServer(options: ServerOptions = {}) {
       return address.port;
     };
     const port = await listen(server, options.port ?? defaultPort, "127.0.0.1", async () => {
-      await toolkits.dispose();
-      await proxy.dispose();
+      // Together, so neither accepts a session while the other closes.
+      await Promise.all([toolkits.dispose(), proxy.dispose()]);
     });
     base = `http://127.0.0.1:${port}`;
     const remote = options.remote;
@@ -1037,13 +1041,15 @@ export async function createProxyServer(options: ServerOptions = {}) {
       : undefined;
     oauth.resume();
     void updater?.check();
+    let closing: Promise<void> | undefined;
     return {
       url: base,
       port,
       remotePort,
       close: () => {
         oauth.stopRefreshing();
-        return Effect.runPromise(Scope.close(scope, Exit.void));
+        // Shared, so a second caller also waits for the shutdown to finish.
+        return (closing ??= Effect.runPromise(Scope.close(scope, Exit.void)));
       },
       sessionCount: () => proxy.sessions.size + toolkits.sessions.size,
     };
