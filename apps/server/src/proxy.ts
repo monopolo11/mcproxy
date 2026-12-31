@@ -2,10 +2,6 @@ import { AssociatedHTTPTransport } from "./http-relay.js";
 import type { JSONRPCMessage, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Scope from "effect/Scope";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { DownstreamTransport } from "./downstream.js";
@@ -50,17 +46,12 @@ interface Session {
   label: string;
   down: DownstreamTransport;
   up: Transport;
-  scope: Scope.Closeable;
   touched: number;
   slot: Slot;
   pending: JSONRPCMessage[];
   pendingBytes: number;
   get?: ServerResponse;
 }
-export class ProxyService extends Context.Service<
-  ProxyService,
-  ProxySessions
->()("mcproxy/ProxySessions") {}
 /**
  * What the UI and API show when an upstream cannot be reached. Names the fix
  * for an untrusted certificate, since Node only reads extra CAs at startup.
@@ -143,7 +134,7 @@ export class ProxySessions {
     log.info("session closed", { session: id, profile: s.label, reason: why });
     s.pending.length = 0;
     s.pendingBytes = 0;
-    const closed = Effect.runPromise(Scope.close(s.scope, Exit.void));
+    const closed = disconnect(s);
     this.closing.add(closed);
     await closed.finally(() => this.closing.delete(closed));
   }
@@ -192,7 +183,6 @@ export class ProxySessions {
           400,
         );
       const id = randomUUID();
-      const scope = Scope.makeUnsafe();
       const generation = this.store.generation(profile.id);
       const up = await this.upstream(profile);
       let slot: Slot;
@@ -226,7 +216,6 @@ export class ProxySessions {
         label: this.store.label(profile),
         up,
         down,
-        scope,
         touched: Date.now(),
         slot,
         pending: [],
@@ -297,23 +286,9 @@ export class ProxySessions {
             .catch(cleanup);
         });
       };
-      // Synchronous up to `up.start()`: a close in between would release the
-      // upstream before it starts and leave its process running.
-      Effect.runSync(
-        Scope.addFinalizer(
-          scope,
-          Effect.promise(async () => {
-            up.onmessage = undefined;
-            down.onmessage = undefined;
-            up.onclose = undefined;
-            down.onclose = undefined;
-            if (up instanceof StreamableHTTPClientTransport)
-              await up.terminateSession().catch(() => {});
-            await Promise.allSettled([up.close(), down.close()]);
-          }),
-        ),
-      );
       try {
+        // Nothing may await between adding the session and this start: a close
+        // in between would release the upstream first and leave its process running.
         await up.start();
         await down.start();
       } catch (error) {
@@ -419,6 +394,17 @@ export class ProxySessions {
       await client.close();
     }
   }
+}
+
+/** Ends a closed session's upstream and downstream; never rejects. */
+async function disconnect({ up, down }: Session) {
+  up.onmessage = undefined;
+  down.onmessage = undefined;
+  up.onclose = undefined;
+  down.onclose = undefined;
+  if (up instanceof StreamableHTTPClientTransport)
+    await up.terminateSession().catch(() => {});
+  await Promise.allSettled([up.close(), down.close()]);
 }
 
 /** Every tool the upstream advertises, following pagination up to a sane bound. */

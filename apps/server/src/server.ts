@@ -7,10 +7,6 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
-import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Scope from "effect/Scope";
 import { ZodError } from "zod";
 import { isAPIError } from "better-auth/api";
 import {
@@ -51,7 +47,7 @@ import {
 } from "./authorize.js";
 import { discoverAuth } from "./discover.js";
 import { callbackCsp, callbackPage, type CallbackOutcome } from "./callback-page.js";
-import { ProxySessions, ProxyService, type CloseReason } from "./proxy.js";
+import { ProxySessions, type CloseReason } from "./proxy.js";
 import { ToolkitSessions } from "./toolkit.js";
 import { logger, reason } from "./log.js";
 import { Updater, updatePatch, type UpdateSource } from "./update.js";
@@ -69,9 +65,6 @@ export interface ServerOptions {
   /** Fetches MCP clients' metadata documents during authorization; tests pass a fake. */
   clientFetch?: (url: URL) => Promise<Response>;
 }
-export class Storage extends Context.Service<Storage, Store>()(
-  "mcproxy/Storage",
-) {}
 const json = (res: ServerResponse, status: number, value?: unknown) => {
   res.writeHead(status, {
     "content-type": "application/json",
@@ -106,23 +99,22 @@ async function body(req: IncomingMessage, empty?: unknown) {
 export async function createProxyServer(options: ServerOptions = {}) {
   const platform = options.platform ?? localPlatform;
   const stateDir = options.stateDir ?? platform.stateDirectory();
-  const scope = Scope.makeUnsafe();
-  const acquire = <A>(open: () => Promise<A>, close: (a: A) => Promise<void>) =>
-    Effect.runPromise(
-      Effect.acquireRelease(
-        Effect.tryPromise({
-          try: open,
-          catch: (cause) =>
-            new AppError(
-              "startup_failed",
-              "Could not initialize local service",
-              500,
-              { cause },
-            ),
-        }),
-        (a) => Effect.promise(() => close(a)),
-      ).pipe(Effect.provideService(Scope.Scope, scope)),
-    );
+  /** Closes what has opened so far; see `closeAll`. */
+  const closers: (() => Promise<void>)[] = [];
+  const acquire = async <A>(open: () => Promise<A>, close: (a: A) => Promise<void>) => {
+    const resource = await open().catch((cause: unknown) => {
+      throw new AppError("startup_failed", "Could not initialize local service", 500, { cause });
+    });
+    closers.push(() => close(resource));
+    return resource;
+  };
+  /** Newest first, one at a time. A failure does not stop the rest; the first one is thrown at the end. */
+  const closeAll = async () => {
+    const failures: unknown[] = [];
+    for (const close of closers.splice(0).reverse())
+      await close().catch((error: unknown) => failures.push(error));
+    if (failures.length) throw failures[0];
+  };
   try {
     const key = await platform.credentials.loadKey(stateDir);
     const store = await acquire(
@@ -190,59 +182,38 @@ export async function createProxyServer(options: ServerOptions = {}) {
       await closeProfile(profileId, "reconnected");
       return profileId;
     };
-    const runtime = Context.make(Storage, store).pipe(
-      Context.add(ProxyService, proxy),
-    );
-    const run = Effect.runPromiseWith(runtime);
     // One handler per listener: whether a request came through the remote
     // listener is decided by the socket it arrived on, never by its headers.
     const listener = (front?: Remote) => (req: IncomingMessage, res: ServerResponse) => {
-      void run(
-        Effect.gen(function* () {
-          const storage = yield* Storage;
-          const sessions = yield* ProxyService;
-          yield* Effect.tryPromise({
-            try: () => handle(storage, sessions, req, res, front),
-            catch: (error) => {
-              const failure =
-                error instanceof AppError
-                  ? error
-                  : error instanceof ZodError
-                    ? new AppError("validation", "Invalid request fields")
-                    : isAPIError(error)
-                      ? new AppError(
-                          typeof error.body?.code === "string" ? error.body.code.toLowerCase() : "auth_failed",
-                          error.body?.message ?? "Request failed",
-                          error.statusCode,
-                        )
-                    : error instanceof Error &&
-                        "code" in error &&
-                        String(error.code).startsWith("SQLITE_CONSTRAINT")
-                      ? new AppError("conflict", "Slug already exists", 409)
-                      : new AppError("internal", "Request failed", 500);
-              // Path only: the query can carry OAuth codes and state.
-              const fields = {
-                method: req.method,
-                path: req.url?.split("?")[0],
-                status: failure.status,
-                code: failure.code,
-                error: failure === error ? undefined : reason(error),
-              };
-              if (failure.status >= 500) log.error("request failed", fields);
-              else log.warn("request rejected", fields);
-              return failure;
-            },
-          });
-        }),
-      ).catch((error) => {
+      void handle(store, proxy, req, res, front).catch((error: unknown) => {
+        const failure =
+          error instanceof AppError
+            ? error
+            : error instanceof ZodError
+              ? new AppError("validation", "Invalid request fields")
+              : isAPIError(error)
+                ? new AppError(
+                    typeof error.body?.code === "string" ? error.body.code.toLowerCase() : "auth_failed",
+                    error.body?.message ?? "Request failed",
+                    error.statusCode,
+                  )
+                : error instanceof Error &&
+                    "code" in error &&
+                    String(error.code).startsWith("SQLITE_CONSTRAINT")
+                  ? new AppError("conflict", "Slug already exists", 409)
+                  : new AppError("internal", "Request failed", 500);
+        // Path only: the query can carry OAuth codes and state.
+        const fields = {
+          method: req.method,
+          path: req.url?.split("?")[0],
+          status: failure.status,
+          code: failure.code,
+          error: failure === error ? undefined : reason(error),
+        };
+        if (failure.status >= 500) log.error("request failed", fields);
+        else log.warn("request rejected", fields);
         if (!res.headersSent)
-          json(res, error instanceof AppError ? error.status : 500, {
-            error: {
-              code: error instanceof AppError ? error.code : "internal",
-              message:
-                error instanceof AppError ? error.message : "Request failed",
-            },
-          });
+          json(res, failure.status, { error: { code: failure.code, message: failure.message } });
         else res.end();
       });
     };
@@ -999,7 +970,7 @@ export async function createProxyServer(options: ServerOptions = {}) {
       });
       res.end(method === "HEAD" ? undefined : data);
     }
-    /** Binds a listener for the scope's lifetime; returns its port. */
+    /** Binds a listener until the daemon closes; returns its port. */
     const listen = async (
       s: typeof server,
       port: number,
@@ -1049,12 +1020,12 @@ export async function createProxyServer(options: ServerOptions = {}) {
       close: () => {
         oauth.stopRefreshing();
         // Shared, so a second caller also waits for the shutdown to finish.
-        return (closing ??= Effect.runPromise(Scope.close(scope, Exit.void)));
+        return (closing ??= closeAll());
       },
       sessionCount: () => proxy.sessions.size + toolkits.sessions.size,
     };
   } catch (error) {
-    await Effect.runPromise(Scope.close(scope, Exit.void));
+    await closeAll();
     throw error;
   }
 }
