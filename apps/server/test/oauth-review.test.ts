@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { Store } from "../src/store.js";
 import { Vault } from "../src/platform.js";
 import { OAuth } from "../src/oauth.js";
+import { mockClock } from "./clock.js";
 
 for (const dynamic of [false, true]) {
   test(`challenge issuer discovery and isolated reconnect (${dynamic ? "dynamic" : "configured"} registration)`, async (t) => {
@@ -67,7 +68,7 @@ for (const dynamic of [false, true]) {
       assert.equal(view().oauthStatus, "error");
       assert.doesNotMatch(JSON.stringify(view()), /PRIVATE_PROVIDER_DETAIL/);
       failExchange = false;
-      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      mockClock(t);
       await oauth.callback(await start(), "first");
       const working = store.secret(profile.id);
       assert.equal(working.tokens?.access_token, "access-1");

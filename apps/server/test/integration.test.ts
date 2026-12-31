@@ -15,6 +15,7 @@ import {
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { createProxyServer } from "../src/server.js";
+import { mockClock } from "./clock.js";
 import { ownerOf } from "./owner.js";
 async function setup() {
   const dir = await mkdtemp(join(tmpdir(), "mcproxy-test-"));
@@ -477,7 +478,7 @@ test("idle OAuth profiles refresh before expiry and resume after restart", async
     const { data } = await env.api(`/api/profiles/${profile.id}/oauth/start`, "POST");
     const params = new URL(data.authorizationUrl).searchParams;
     fixture.challenge = params.get("code_challenge")!;
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    mockClock(t);
     const callback = await fetch(`${env.daemon.url}/oauth/callback?state=${params.get("state")}&code=fake`);
     assert.equal(callback.status, 200);
     t.mock.timers.tick(55 * minute - 1);
