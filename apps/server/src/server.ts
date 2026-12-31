@@ -7,7 +7,10 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, relative, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
-import { Context, Effect, Exit, Scope } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import { ZodError } from "zod";
 import { isAPIError } from "better-auth/api";
 import {
@@ -109,11 +112,12 @@ export async function createProxyServer(options: ServerOptions = {}) {
       Effect.acquireRelease(
         Effect.tryPromise({
           try: open,
-          catch: () =>
+          catch: (cause) =>
             new AppError(
               "startup_failed",
               "Could not initialize local service",
               500,
+              { cause },
             ),
         }),
         (a) => Effect.promise(() => close(a)),

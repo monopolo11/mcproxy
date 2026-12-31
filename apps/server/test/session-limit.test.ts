@@ -1,6 +1,7 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,24 +17,39 @@ const message = z.object({ id: z.number().optional(), method: z.string() });
 async function upstream() {
   const holding = new Set<string>();
   const held: { method: string; answer: () => void }[] = [];
-  const reply = (res: ServerResponse, id: number, result: object) =>
+  /** Sessions the daemon opened here and has not ended. */
+  const open = new Set<string>();
+  const reply = (res: ServerResponse, id: number, result: object, headers = {}) =>
     res
-      .writeHead(200, { "Content-Type": "application/json" })
+      .writeHead(200, { "Content-Type": "application/json", ...headers })
       .end(JSON.stringify({ jsonrpc: "2.0", id, result }));
   const server = createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      const answer = () => {
+        open.delete(String(req.headers["mcp-session-id"]));
+        res.writeHead(200).end();
+      };
+      if (holding.has("DELETE")) held.push({ method: "DELETE", answer });
+      else answer();
+      return;
+    }
     if (req.method !== "POST") return void res.writeHead(405).end();
     let body = "";
     for await (const chunk of req) body += chunk;
     const { id, method } = message.parse(JSON.parse(body));
     if (id === undefined) return void res.writeHead(202).end();
-    const answer = () =>
+    const answer = () => {
+      if (method !== "initialize")
+        return void reply(res, id, { tools: [{ name: "echo", inputSchema: { type: "object" } }] });
+      const session = randomUUID();
+      open.add(session);
       reply(
         res,
         id,
-        method === "initialize"
-          ? { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } }
-          : { tools: [] },
+        { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1" } },
+        { "mcp-session-id": session },
       );
+    };
     if (holding.has(method)) held.push({ method, answer });
     else answer();
   });
@@ -45,6 +61,7 @@ async function upstream() {
     url: `http://127.0.0.1:${address.port}/mcp`,
     holding,
     held,
+    open,
     release(count = held.length) {
       for (const { answer } of held.splice(0, count)) answer();
     },
@@ -114,8 +131,9 @@ async function setup(t: TestContext) {
         return response.headers.get("mcp-session-id")!;
       },
       /** A request that reaches the upstream only for methods it is holding. */
-      async request(session: string, method: "ping" | "tools/list" = "ping") {
-        const response = await send("POST", session, { id: 2, method, params: {} });
+      async request(session: string, method: "ping" | "tools/list" | "tools/call" = "ping") {
+        const params = method === "tools/call" ? { name: "slow_echo" } : {};
+        const response = await send("POST", session, { id: 2, method, params });
         return { status: response.status, body: await response.text() };
       },
       listen: (session: string) => send("GET", session),
@@ -253,4 +271,51 @@ test("sessions still close after thirty idle minutes", async (t) => {
   assert.equal(env.daemon.sessionCount(), 2);
   t.mock.timers.tick(60_000);
   assert.equal(env.daemon.sessionCount(), 0);
+});
+
+test("shutdown waits for sessions that are already closing", async (t) => {
+  const env = await setup(t);
+  const profile = await env.direct.open();
+  const toolkit = await env.kit.open();
+  await env.kit.request(toolkit, "tools/list");
+  env.slow.holding.add("DELETE");
+  await env.direct.end(profile);
+  await env.kit.end(toolkit);
+  await until(() => env.slow.held.length === 2);
+  assert.equal(env.daemon.sessionCount(), 0);
+
+  let closed = false;
+  const closing = env.daemon.close().then(() => (closed = true));
+  for (let left = 2; left > 0; left--) {
+    await delay(50);
+    assert.equal(closed, false);
+    env.slow.release(1);
+  }
+  await closing;
+  assert.equal(env.slow.open.size, 0);
+});
+
+test("a toolkit request that outlives its session opens no new upstream", async (t) => {
+  const env = await setup(t);
+  const session = await env.kit.open();
+  env.slow.holding.add("tools/list").add("DELETE");
+  // Calling before listing makes the daemon list first, so it connects again to call.
+  const call = env.kit.request(session, "tools/call").catch(() => {});
+  await until(() => env.slow.held.length === 1);
+  await env.kit.end(session);
+  await until(() => env.slow.held.length === 2);
+  env.slow.release(1);
+  await delay(100);
+  env.slow.release();
+  await call;
+  await env.daemon.close();
+  assert.equal(env.slow.open.size, 0);
+});
+
+test("a session whose upstream never initialized is closed", async (t) => {
+  const env = await setup(t);
+  await env.slow.close();
+  const response = await env.direct.initialize();
+  assert.match(await response.text(), /Upstream request failed/);
+  await until(() => env.daemon.sessionCount() === 0);
 });

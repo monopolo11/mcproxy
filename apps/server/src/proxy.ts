@@ -2,7 +2,10 @@ import { AssociatedHTTPTransport } from "./http-relay.js";
 import type { JSONRPCMessage, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Context, Effect, Exit, Scope } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { DownstreamTransport } from "./downstream.js";
@@ -72,6 +75,8 @@ export class ProxySessions {
   readonly sessions = new Map<string, Session>();
   /** Shared with toolkit and root sessions. */
   readonly limit = new SessionLimit();
+  /** Teardowns in progress. Their sessions have left the map, so `dispose` waits for them here. */
+  private readonly closing = new Set<Promise<void>>();
   private stopping = false;
   private readonly timer: ReturnType<typeof setInterval>;
   constructor(
@@ -138,7 +143,9 @@ export class ProxySessions {
     log.info("session closed", { session: id, profile: s.label, reason: why });
     s.pending.length = 0;
     s.pendingBytes = 0;
-    await Effect.runPromise(Scope.close(s.scope, Exit.void));
+    const closed = Effect.runPromise(Scope.close(s.scope, Exit.void));
+    this.closing.add(closed);
+    await closed.finally(() => this.closing.delete(closed));
   }
   async closeProfile(id: string, why: CloseReason) {
     await Promise.all(
@@ -158,9 +165,8 @@ export class ProxySessions {
   async dispose() {
     this.stopping = true;
     clearInterval(this.timer);
-    await Promise.all(
-      [...this.sessions.keys()].map((id) => this.close(id, "shutdown")),
-    );
+    for (const id of [...this.sessions.keys()]) void this.close(id, "shutdown");
+    await Promise.all(this.closing);
   }
   async handle(
     profile: Profile,
@@ -271,30 +277,41 @@ export class ProxySessions {
         void down.send(message, { relatedRequestId }).catch(cleanup);
       };
       down.onmessage = (message) => {
-        void up.send(message).catch(() => {
-          if (isJSONRPCRequest(message))
-            void down
-              .send({
-                jsonrpc: "2.0",
-                id: message.id,
-                error: { code: -32000, message: "Upstream request failed" },
-              })
-              .catch(cleanup);
-          else cleanup();
+        void up.send(message).catch((error) => {
+          // Closing the session cuts its requests off; that is no failure.
+          if (!this.sessions.has(id)) return;
+          log.warn("upstream request failed", {
+            session: id,
+            profile: currentSession.label,
+            error: reason(error),
+          });
+          if (!isJSONRPCRequest(message)) return cleanup();
+          void down
+            .send({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: { code: -32000, message: "Upstream request failed" },
+            })
+            // Without an initialized upstream the session can never be used.
+            .then(isInitializeRequest(message) ? end("upstream-failed") : undefined)
+            .catch(cleanup);
         });
       };
-      await Effect.runPromise(
-        Effect.acquireRelease(Effect.succeed(session), (s) =>
+      // Synchronous up to `up.start()`: a close in between would release the
+      // upstream before it starts and leave its process running.
+      Effect.runSync(
+        Scope.addFinalizer(
+          scope,
           Effect.promise(async () => {
-            s.up.onmessage = undefined;
-            s.down.onmessage = undefined;
-            s.up.onclose = undefined;
-            s.down.onclose = undefined;
-            if (s.up instanceof StreamableHTTPClientTransport)
-              await s.up.terminateSession().catch(() => {});
-            await Promise.allSettled([s.up.close(), s.down.close()]);
+            up.onmessage = undefined;
+            down.onmessage = undefined;
+            up.onclose = undefined;
+            down.onclose = undefined;
+            if (up instanceof StreamableHTTPClientTransport)
+              await up.terminateSession().catch(() => {});
+            await Promise.allSettled([up.close(), down.close()]);
           }),
-        ).pipe(Effect.provideService(Scope.Scope, scope)),
+        ),
       );
       try {
         await up.start();
