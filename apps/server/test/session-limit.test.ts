@@ -285,7 +285,9 @@ test("shutdown waits for sessions that are already closing", async (t) => {
   assert.equal(env.daemon.sessionCount(), 0);
 
   let closed = false;
-  const closing = env.daemon.close().then(() => (closed = true));
+  // A second caller, such as a signal during an update's restart, waits too.
+  const closing = Promise.race([env.daemon.close(), env.daemon.close()]).then(() => (closed = true));
+  assert.equal((await env.direct.initialize()).status, 503);
   for (let left = 2; left > 0; left--) {
     await delay(50);
     assert.equal(closed, false);

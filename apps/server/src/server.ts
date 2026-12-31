@@ -1031,8 +1031,8 @@ export async function createProxyServer(options: ServerOptions = {}) {
       return address.port;
     };
     const port = await listen(server, options.port ?? defaultPort, "127.0.0.1", async () => {
-      await toolkits.dispose();
-      await proxy.dispose();
+      // Together, so neither accepts a session while the other closes.
+      await Promise.all([toolkits.dispose(), proxy.dispose()]);
     });
     base = `http://127.0.0.1:${port}`;
     const remote = options.remote;
@@ -1041,13 +1041,15 @@ export async function createProxyServer(options: ServerOptions = {}) {
       : undefined;
     oauth.resume();
     void updater?.check();
+    let closing: Promise<void> | undefined;
     return {
       url: base,
       port,
       remotePort,
       close: () => {
         oauth.stopRefreshing();
-        return Effect.runPromise(Scope.close(scope, Exit.void));
+        // Shared, so a second caller also waits for the shutdown to finish.
+        return (closing ??= Effect.runPromise(Scope.close(scope, Exit.void)));
       },
       sessionCount: () => proxy.sessions.size + toolkits.sessions.size,
     };

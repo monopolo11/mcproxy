@@ -264,14 +264,14 @@ export class ToolkitSessions {
     );
   }
   private connect(session: Session, member: Member) {
-    // A request can outlive its session; an upstream opened now would never close.
-    if (!this.sessions.has(session.id))
-      throw new McpError(ErrorCode.ConnectionClosed, "Session closed");
     member.connecting ??= (async () => {
       const client = new Client({ name: "mcproxy-toolkit", version: "0.1.0" });
       let up: Transport | undefined;
       try {
         up = await this.proxy.upstream(member.profile);
+        // A request can outlive its session; an upstream opened now might never close.
+        if (!this.sessions.has(session.id))
+          throw new McpError(ErrorCode.ConnectionClosed, "Session closed");
         await client.connect(up, { timeout: 10_000 });
       } catch (error) {
         log.warn("member connect failed", {
