@@ -4,8 +4,7 @@
  *
  *   2026-10-27 10:03:12.345 INFO  [proxy] session closed session=3f2a... profile=linear/work reason=idle
  *
- * `logger(scope)` returns plain functions: the daemon is Promise-based, so
- * there is no Effect logger to route through. Timestamps are local time.
+ * `logger(scope)` returns plain functions. Timestamps are local time.
  * Values containing spaces, quotes or `=` are JSON-quoted; undefined fields
  * are dropped. Errors print `reason(error)`, never their message, so upstream
  * error text stays out of the logs. Never pass tokens, headers, bodies or
